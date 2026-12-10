@@ -159,7 +159,9 @@ def test_plain_gemm_of_16_rows_is_exact(
 
 @pytest.mark.isolated
 @pytest.mark.parametrize(
-    ("rows", "columns"), [(16, 16), (16, 32), (32, 16), (32, 32)], ids=str
+    ("rows", "columns"),
+    [(16, 16), (16, 32), (32, 16), (32, 32), (16, 64), (16, 128)],
+    ids=str,
 )
 def test_chain_stays_on_amx(rows: int, columns: int) -> None:
     """Every product of the chain, as off AMX the results are right, too."""
@@ -186,11 +188,12 @@ def test_chain_stays_on_amx(rows: int, columns: int) -> None:
 @pytest.mark.isolated
 @pytest.mark.parametrize(
     ("rows", "columns"),
-    [(16, 16), (16, 32), (32, 16), (32, 32), (48, 48), (64, 64)],
+    [(16, 16), (16, 32), (32, 16), (32, 32), (48, 48), (64, 64), (16, 64), (16, 128)],
     ids=str,
 )
 def test_chain_starts_from_its_accumulator(rows: int, columns: int) -> None:
-    """32 rows by 16 columns were silently wrong, 16 rows crashed."""
+    """32 rows by 16 columns were silently wrong, 16 rows crashed. 16 rows on 64
+    or more columns: 16 x 64 register tiles (``widen_amx_register_tiles``)."""
     torch.manual_seed(0)
     a, b = _small(2, rows, 32, 2), _small(4, 2, 32, columns, 2)
     bias = _small(rows, columns) * 8 + 1

@@ -455,6 +455,18 @@ def pin_amx_off_tile_sizes(strategy: str = "register_parallel") -> ir.Module:
     return schedule
 
 
+def widen_amx_register_tiles() -> ir.Module:
+    """Schedule: every function's AMX contractions of one block of rows on
+    columns of a multiple of 64 annotated with 16 x 64 register tiles, so a
+    tile reads each K pair's 64 columns of a wide VNNI panel in one pass."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.widen_amx_register_tiles(funcs)
+        transform.yield_()
+    return schedule
+
+
 def keep_partial_copies() -> ir.Module:
     """Schedule: every function's copies into or out of a part of a buffer kept from
     ``vectorize_all``, which would lose other uses of the buffer."""

@@ -68,6 +68,7 @@ from .unmask_contractions import unmask_contractions
 from .update_in_place import update_in_place
 from .vectorize_pads import vectorize_pads
 from .version_padded_operands import version_padded_operands
+from .widen_amx_register_tiles import widen_amx_register_tiles
 from .widen_misread_amx_operands import widen_misread_amx_operands
 from .widen_transposes import widen_transposes
 from .write_accumulator_results import write_accumulator_results
@@ -139,6 +140,7 @@ __all__ = [
     "update_in_place",
     "vectorize_pads",
     "version_padded_operands",
+    "widen_amx_register_tiles",
     "widen_misread_amx_operands",
     "widen_transposes",
     "write_accumulator_results",

@@ -73,6 +73,9 @@ Pipeline:
   ## Contractions kept off AMX (normalize_amx_contractions) tiled as without AMX;
   ## each tiling stage re-tiles the ops the previous one made.
   - schedule: "helion_transforms.py[gen=pin_amx_off_tile_sizes]{strategy=register_parallel}"
+  ## AMX register tiles of one block of rows span 64 columns: one pass over a
+  ## wide VNNI panel's K pairs instead of two.
+  - schedule: "helion_transforms.py[gen=widen_amx_register_tiles]"
   ## Loops with side effects aren't copied into the tile loops of their users.
   - schedule: "helion_transforms.py[gen=shield_effects]"
   - include: x86_64/tile-and-fuse.yaml {
