@@ -10,12 +10,13 @@ from __future__ import annotations
 from unittest import mock
 
 import helion
+import helion.language as hl
 import pytest
 import torch
 
 from tests import view_read_cases as cases
 
-import helion_mlir_backend  # noqa: F401
+import helion_mlir_backend
 from helion_mlir_backend._compiler.mlir import driver
 from helion_mlir_backend._compiler.mlir.support import UnsupportedOperationError
 
@@ -151,3 +152,225 @@ def test_overlaps_any_of_sorted_spans(span: tuple[int, int], expected: bool) -> 
     tensor.numel.return_value = span[1] - span[0]
     with mock.patch.object(driver, "_byte_span", return_value=span):
         assert driver._overlaps_any(tensor, [(10, 20), (40, 50)]) is expected
+
+
+def _scale_then_sum_pairs(x: torch.Tensor, scratch: torch.Tensor) -> torch.Tensor:
+    rows = x.size(0)
+    panels = hl.specialize(scratch.size(1))
+    columns = hl.specialize(scratch.size(2))
+    hl.specialize(scratch.size(3))
+    hl.specialize(x.size(1))
+    hl.specialize(x.size(2))
+    hl.specialize(x.size(3))
+    pairs = scratch.view(
+        scratch.size(0), scratch.size(1) * scratch.size(2), scratch.size(3)
+    )
+    out = torch.empty((rows, panels * columns), dtype=x.dtype, device=x.device)
+    for tm, tp in hl.tile([rows, panels]):
+        scratch[tm, tp, :, :] = x[tm, tp, :, :] * 2.0
+    hl.barrier()
+    for tm, tn in hl.tile([rows, panels * columns]):
+        out[tm, tn] = pairs[tm, tn, 0] + pairs[tm, tn, 1]
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+def test_reshape_of_a_parameter_written_in_the_phase_before(static: bool) -> None:
+    """A later phase reads a written parameter through its host reshape: the reshape
+    aliases the parameter, also where its row count is a runtime size (its storage
+    offset is then a symbol, as the parameter's). New values and rows per call."""
+    kernel = helion.kernel(
+        _scale_then_sum_pairs,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 1, 4, 8]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    storage = torch.zeros(12, 4, 8, 2)
+    for call, (rows, first) in enumerate([(8, None), (8, 0), (6, 0), (5, 3), (8, 4)]):
+        torch.manual_seed(call)
+        x = torch.randn(rows, 4, 8, 2)
+        # The first call's is a tensor of its own (strides known), the others rows
+        # of a larger one.
+        if first is None:
+            scratch = torch.zeros(rows, 4, 8, 2)
+        else:
+            scratch = storage[first : first + rows]
+        out = kernel(x, scratch)
+        torch.testing.assert_close(out, (x * 2.0).view(rows, 32, 2).sum(-1))
+        torch.testing.assert_close(scratch, x * 2.0)
+
+
+def test_views_with_an_offset_alias_their_parameter() -> None:
+    """Rows from the middle of a tensor: the view's storage offset is its
+    parameter's, not 0."""
+    kernel = helion.kernel(
+        _scale_then_sum_pairs,
+        backend="mlir",
+        static_shapes=True,
+        config=helion.Config(block_sizes=[4, 1, 4, 8]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    storage = torch.zeros(12, 4, 8, 2)
+    for call in range(2):
+        torch.manual_seed(call)
+        x = torch.randn(8, 4, 8, 2)
+        out = kernel(x, storage[2:10])
+        torch.testing.assert_close(out, (x * 2.0).view(8, 32, 2).sum(-1))
+        assert not storage[:2].any()
+        assert not storage[10:].any()
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+def test_views_below_autograd_alias_their_parameter(static: bool) -> None:
+    """The first call, which compiles, in the CPU kernel of a dispatcher op: views
+    made there do not record their base."""
+    kernel = helion.kernel(
+        _scale_then_sum_pairs,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 1, 4, 8]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    name = f"view_reads_{'static' if static else 'dynamic'}"
+    library = torch.library.Library(name, "DEF")
+    library.define("op(Tensor x) -> Tensor")
+    library.impl("op", lambda x: kernel(x, torch.zeros_like(x)), "CPU")
+    for call in range(2):
+        torch.manual_seed(call)
+        x = torch.randn(8, 4, 8, 2)
+        out = getattr(torch.ops, name).op(x)
+        torch.testing.assert_close(out, (x * 2.0).view(8, 32, 2).sum(-1))
+
+
+def _add_one_to_bits(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    bits = x.view(torch.int32)
+    out = torch.empty((m, n), dtype=torch.int32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = bits[tm, tn] + 1
+    return out
+
+
+def _add_one_to_negated(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.shape
+    negated = torch._neg_view(x)
+    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = negated[tm, tn] + 1.0
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+@pytest.mark.parametrize(
+    ("fn", "reference"),
+    [
+        (_add_one_to_bits, lambda x: x.view(torch.int32) + 1),
+        (_add_one_to_negated, lambda x: -x + 1.0),
+    ],
+    ids=["dtype", "negated"],
+)
+def test_views_of_other_values_do_not_alias(fn, reference, static: bool) -> None:
+    """Views with all of a parameter's elements in order, but read as other values."""
+    kernel = helion.kernel(
+        fn,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 8]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    for call in range(2):
+        torch.manual_seed(call)
+        x = torch.randn(8, 16)
+        torch.testing.assert_close(kernel(x.clone()), reference(x), rtol=0, atol=0)
+
+
+def _view_of(x: torch.Tensor, kind: str) -> torch.Tensor:
+    """Views of a square ``x``, rows 1 to N of a larger tensor, with as many
+    elements as ``x``: reshapes, and others that share its storage."""
+    n = x.size(0)
+    if kind == "same":
+        return x.view(n, n)
+    if kind == "unit_dim":
+        return x.view(n, 1, n).squeeze(1)
+    if kind == "expanded_unit_dim":
+        return x.unsqueeze(1).expand(n, 1, n).squeeze(1)
+    if kind == "transposed":
+        return x.t()
+    if kind == "permuted":
+        return x.unsqueeze(0).permute(2, 1, 0).squeeze(2)
+    if kind == "other_start":
+        return x.as_strided((n, n), (n, 1), x.storage_offset() + n)
+    if kind == "expanded_column":
+        return x[:, :1].expand(n, n)
+    if kind == "expanded_row":
+        return x[:1].expand(n, n)
+    assert kind == "overlapping"
+    return x.as_strided((n, n), (1, 1), x.storage_offset())
+
+
+VIEW_KINDS = (
+    "same",
+    "unit_dim",
+    "expanded_unit_dim",
+    "transposed",
+    "permuted",
+    "other_start",
+    "expanded_column",
+    "expanded_row",
+    "overlapping",
+)
+
+
+def _read_view(x: torch.Tensor, kind: hl.constexpr) -> torch.Tensor:
+    y = _view_of(x, kind)
+    out = torch.empty(y.size(), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile(y.size()):
+        out[tm, tn] = y[tm, tn] + 1.0
+    return out
+
+
+def _write_then_read_view(x: torch.Tensor, kind: hl.constexpr) -> torch.Tensor:
+    y = _view_of(x, kind)
+    out = torch.empty(y.size(), dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile(x.size()):
+        x[tm, tn] = x[tm, tn] * 2.0
+    hl.barrier()
+    for tm, tn in hl.tile(y.size()):
+        out[tm, tn] = y[tm, tn] + 1.0
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+@pytest.mark.parametrize("written", [False, True], ids=["read", "written"])
+@pytest.mark.parametrize("kind", VIEW_KINDS)
+def test_views_that_share_storage_are_right_or_refused(
+    kind: str, written: bool, static: bool
+) -> None:
+    """Only a view with the parameter's elements in order stands for it: any other
+    is read as it is, with the values stored before the read, or refused."""
+    kernel = helion.kernel(
+        _write_then_read_view if written else _read_view,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 8] * (1 + written)),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    try:
+        for call in range(6):  # three Python calls, three native ones
+            helion_mlir_backend.set_native_call(call > 2)
+            torch.manual_seed(call)
+            storage = torch.randn(18, 16)
+            expected = storage.clone()
+            if written:
+                expected[1:17] *= 2.0
+            reference = _view_of(expected[1:17], kind) + 1.0
+            try:
+                out = kernel(storage[1:17], kind)
+            except UnsupportedOperationError:
+                assert written
+                continue
+            torch.testing.assert_close(out, reference, rtol=0, atol=0)
+            torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+    finally:
+        helion_mlir_backend.set_native_call(True)

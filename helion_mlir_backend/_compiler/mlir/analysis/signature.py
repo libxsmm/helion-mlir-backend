@@ -430,7 +430,9 @@ def _on_tile_positions(hf: HostFunction, expr: sympy.Basic) -> bool:
 def _declared_base(
     hf: HostFunction, tensor: torch.Tensor, tensor_params: list[str]
 ) -> str | None:
-    """The declared parameter a host tensor is a view of, via origins and ``._base``."""
+    """The declared parameter a host tensor is a view of, via origins and ``._base``;
+    below autograd (in a dispatcher op's kernel) views have no ``_base``: there, the
+    one parameter with its storage."""
     seen: set[int] = set()
     current: torch.Tensor | None = tensor
     while isinstance(current, torch.Tensor) and id(current) not in seen:
@@ -439,13 +441,24 @@ def _declared_base(
         if origin is not None and origin.host_str() in tensor_params:
             return origin.host_str()
         current = getattr(current, "_base", None)
-    return None
+    storage = tensor.untyped_storage()._cdata
+    owners = [
+        name
+        for name in tensor_params
+        if hf.params.arguments[name].untyped_storage()._cdata == storage
+    ]
+    return owners[0] if len(owners) == 1 else None
 
 
 def _same_elements(view: torch.Tensor, base: torch.Tensor) -> bool:
-    """Whether ``view`` provably holds all of ``base``'s elements in row-major order."""
+    """Whether ``view`` provably holds all of ``base``'s elements in row-major order,
+    and as the same values: no view of another dtype, of negated or of conjugated
+    elements. Offsets are compared: a runtime-size parameter's is a symbol, not 0."""
     return (
-        statically_known_true(view.storage_offset() == 0)
+        view.dtype == base.dtype
+        and view.is_neg() == base.is_neg()
+        and view.is_conj() == base.is_conj()
+        and statically_known_true(view.storage_offset() == base.storage_offset())
         and statically_known_true(view.numel() == base.numel())
         and _row_major(view)
         and _row_major(base)
