@@ -249,7 +249,15 @@ def _owned(
 
 
 def _trip_count(bound: LoopBounds) -> int | ir.Value:
-    """``ceildiv(end - begin, step)``, static when both bounds are."""
+    """``ceildiv(end - begin, step)``, static when both bounds are. A loop that goes
+    down has the iterations of the one back up, 0 if its end isn't below its begin."""
+    if bound.step < 0:
+        up = LoopBounds(begin=bound.end, end=bound.begin, step=-bound.step)
+        trips = _trip_count(up)
+        if isinstance(trips, int):
+            return max(trips, 0)
+        zero = arith_d.ConstantOp(ir.IndexType.get(), 0).result
+        return arith_d.maxsi(trips, zero)
     if isinstance(bound.begin, int) and isinstance(bound.end, int):
         return -(-(bound.end - bound.begin) // bound.step)
     operands: list[ir.Value] = []
@@ -267,6 +275,21 @@ def _trip_count(bound: LoopBounds) -> int | ir.Value:
     return affine_d.AffineApplyOp(
         ir.AffineMap.get(0, len(operands), [expr]), operands
     ).result
+
+
+def _positions(bound: LoopBounds) -> tuple[int | ir.Value, int | ir.Value]:
+    """The range, its end excluded, that the loop's positions are in: ``begin`` and
+    ``end``, or, going down, what is between them with ``begin`` and without ``end``."""
+    if bound.step > 0:
+        return bound.begin, bound.end
+
+    def after(value: int | ir.Value) -> int | ir.Value:
+        if isinstance(value, int):
+            return value + 1
+        expr = ir.AffineDimExpr.get(0) + 1
+        return emit.affine_apply(expr, [value])
+
+    return after(bound.end), after(bound.begin)
 
 
 def _emit_forall(
@@ -487,7 +510,7 @@ def _bind_grid_iv(
     ctx.bind_loop(
         block_id,
         _tile_offset(trip_iv, bound.begin, bound.step),
-        (bound.begin, bound.end),
+        _positions(bound),
     )
 
 
@@ -560,28 +583,38 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         end: int | ir.Value,
         carried: list[ir.Value],
     ) -> list[ir.Value]:
-        # A lower bound that is a value counts from 0, with the offset in the body.
-        moved = isinstance(begin, ir.Value)
+        bound = LoopBounds(begin=begin, end=end, step=bounds[level].step)
+        down = bound.step < 0
+        # ``scf.for`` only goes up: going down, it counts the iterations. A lower bound
+        # that is a value counts from 0, too, with the offset in the body.
+        moved = isinstance(begin, ir.Value) and not down
+        first = ctx.index_const(0) if moved or down else ctx.as_index(begin)
+        if down:
+            last = ctx.as_index(_trip_count(bound))
+        elif moved:
+            last = arith_d.SubIOp(ctx.as_index(end), begin).result
+        else:
+            last = ctx.as_index(end)
         for_op = scf_d.ForOp(
-            ctx.index_const(0) if moved else ctx.as_index(begin),
-            arith_d.SubIOp(ctx.as_index(end), begin).result
-            if moved
-            else ctx.as_index(end),
-            ctx.index_const(bounds[level].step),
+            first,
+            last,
+            ctx.index_const(1 if down else bound.step),
             iter_args=[*carried, *(ctx.tensors.value(name) for name in names)],
         )
         count = len(carried)
         block_args = list(for_op.inner_iter_args)
         with ir.InsertionPoint(for_op.body):
             offset = for_op.induction_variable
-            if moved:
+            if down:
+                offset = _tile_offset(offset, begin, bound.step)
+            elif moved:
                 offset = arith_d.AddIOp(begin, offset).result
         with (
             ir.InsertionPoint(for_op.body),
             ctx.enter_for_loop(
                 block_ids[level],
                 offset,
-                (begin, end),
+                _positions(bound),
                 _enclosing_span(ctx, block_ids[level]),
             ),
         ):
@@ -728,7 +761,10 @@ def _whole_tiles_end(
 ) -> int | ir.Value:
     """Where the loop's whole tiles end: ``end`` itself unless both bounds are static
     and the last tile is partial, but not the only one. Runtime bounds stay one loop: a
-    loop with no trip has to stay so, and ``tile.count`` counts that loop's tiles."""
+    loop with no trip has to stay so, and ``tile.count`` counts that loop's tiles. Single
+    positions, and loops that go down, have no partial tile."""
+    if step <= 1:
+        return end
     if isinstance(begin, int) and isinstance(end, int) and begin < end:
         whole = begin + (end - begin) // step * step
         return end if whole in (begin, end) else whole
