@@ -52,10 +52,15 @@ import math
 import mmap
 import os
 from pathlib import Path
+import sys
 import threading
+from typing import TYPE_CHECKING
 import warnings
 
 import torch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 OUTPUT_POOL_ENV = "HELION_MLIR_OUTPUT_POOL"
 # Below this torch allocates: a pool hit is a visible share of a small GEMM, and a
@@ -120,9 +125,15 @@ class _Block:
         self.mapping.close()
 
 
-def _return_block(lease: ctypes.Array) -> None:
+def _return_block(
+    lease: ctypes.Array, _exiting: Callable[[], bool] = sys.is_finalizing
+) -> None:
     # Runs wherever the storage dies, possibly inside the garbage collector during
     # _take on this very thread: only an atomic append, then a try at the lock.
+    # At interpreter exit this module's globals may be gone (hence the default
+    # argument), and nothing takes a block any more.
+    if _exiting():
+        return
     _returned.append(lease.block)
     _settle()
 

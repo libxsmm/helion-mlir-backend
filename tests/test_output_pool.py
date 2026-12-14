@@ -599,6 +599,24 @@ def test_interpreter_shutdown_with_live_blocks(tmp_path: Path) -> None:
     assert "end" in done.stdout
 
 
+def test_blocks_freed_after_the_module_at_exit(tmp_path: Path) -> None:
+    done = _script(
+        tmp_path,
+        """
+        import sys
+        # Modules still in use at exit are cleared latest import first: torch's
+        # globals go after those of the pool's module.
+        torch.held = [run(x) for _ in range(3)]
+        torch.pool = sys.modules[stats.__module__]
+        assert stats()["misses"] >= 3
+        print("end")
+        """,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "end" in done.stdout
+    assert "Exception ignored" not in done.stderr, done.stderr
+
+
 def test_quiet_window_faults_skips_noise_but_not_lost_pages() -> None:
     def touch_fresh_pages() -> None:
         pages = mmap.mmap(-1, 512 * mmap.PAGESIZE)
