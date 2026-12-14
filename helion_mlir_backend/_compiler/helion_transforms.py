@@ -684,9 +684,20 @@ def first_touch_outputs(
     return schedule
 
 
+def merge_parallel_regions() -> ir.Module:
+    """Schedule: consecutive parallel loops of a function with a runtime size in one
+    OpenMP region, with a barrier between them."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.merge_parallel_regions(funcs)
+        transform.yield_()
+    return schedule
+
+
 def serial_single_iterations() -> ir.Module:
-    """Schedule: parallel loops of runtime extent run on the calling thread
-    when they have a single iteration (OpenMP's ``if`` clause)."""
+    """Schedule: parallel loops of runtime extent, or runs of them in one region, run
+    on the calling thread when each has a single iteration."""
     ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
         funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")

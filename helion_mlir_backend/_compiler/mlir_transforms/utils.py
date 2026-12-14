@@ -90,6 +90,13 @@ def has_runtime_size(function: ir.Operation) -> bool:
     )
 
 
+def has_clauses(op: ir.Operation, besides: Sequence[str] = ()) -> bool:
+    """Whether the OpenMP op has a clause: an operand, or an attribute other than its
+    operand counts and those named ``besides``."""
+    names = {getattr(attr, "name", attr) for attr in op.attributes}
+    return bool(len(list(op.operands)) or names - {"operandSegmentSizes", *besides})
+
+
 def has_static_shape(op: ir.OpView) -> bool:
     return all(
         ir.ShapedType(value.type).has_static_shape

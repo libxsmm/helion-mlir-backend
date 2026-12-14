@@ -16,20 +16,15 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .utils import has_clauses
 from .utils import payload_ops
-
-# The attributes a loop may carry here: no clause but its schedule.
-_LOOP_ATTRIBUTES = {"operandSegmentSizes", "schedule_kind"}
 
 
 def _final_loop(parallel: ir.Operation) -> ir.Operation | None:
     """The ``omp.wsloop`` that ends ``parallel``'s region, if the region has no
     clause, its block's last ops are that loop and the terminator, and the loop
     has no clause but a static schedule (no ``nowait`` yet)."""
-    if len(list(parallel.operands)):
-        return None
-    names = {getattr(attr, "name", attr) for attr in parallel.attributes}
-    if names - {"operandSegmentSizes"}:
+    if has_clauses(parallel):
         return None
     blocks = list(parallel.regions[0].blocks)
     if len(blocks) != 1:
@@ -38,12 +33,9 @@ def _final_loop(parallel: ir.Operation) -> ir.Operation | None:
     if len(ops) < 2 or ops[-1].name != "omp.terminator" or ops[-2].name != "omp.wsloop":
         return None
     loop = ops[-2]
-    if len(list(loop.operands)):
+    if has_clauses(loop, besides=["schedule_kind"]):
         return None
-    names = {getattr(attr, "name", attr) for attr in loop.attributes}
-    if names - _LOOP_ATTRIBUTES:
-        return None
-    if "schedule_kind" in names and loop.attributes["schedule_kind"] != (
+    if "schedule_kind" in loop.attributes and loop.attributes["schedule_kind"] != (
         ir.Attribute.parse("#omp.schedulekind<static>")
     ):
         return None

@@ -39,6 +39,7 @@ from .match_partial_amx_tiles import match_partial_amx_tiles
 from .match_scalar_contractions import match_scalar_contractions
 from .materialize_copies import materialize_copies
 from .materialize_operand_pads import materialize_operand_pads
+from .merge_parallel_regions import merge_parallel_regions
 from .move_offsets_to_subview import move_offsets_to_subview
 from .normalize_amx_contractions import normalize_amx_contractions
 from .nowait_final_loops import nowait_final_loops
@@ -114,6 +115,7 @@ __all__ = [
     "match_scalar_contractions",
     "materialize_copies",
     "materialize_operand_pads",
+    "merge_parallel_regions",
     "move_offsets_to_subview",
     "normalize_amx_contractions",
     "nowait_final_loops",

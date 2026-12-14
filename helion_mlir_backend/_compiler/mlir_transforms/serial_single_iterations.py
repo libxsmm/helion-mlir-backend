@@ -10,6 +10,8 @@ enter a serialized region). The versioning ``scf.if`` is marked (SERIAL_VERSION)
 hoist_allocas takes the serial copy's small buffers to the function entry.
 """
 
+from itertools import starmap
+
 from mlir import ir
 from mlir.dialects import arith
 from mlir.dialects import ext
@@ -20,6 +22,7 @@ from mlir.dialects.transform import DiagnosedSilenceableFailure
 
 from .dialect import HelionTransformDialect
 from .dialect import transform_op
+from .utils import has_clauses
 from .utils import is_within
 from .utils import payload_ops
 
@@ -35,18 +38,19 @@ def _constant(value: ir.Value) -> bool:
     )
 
 
-def _loop_nest(parallel: ir.Operation) -> ir.Operation | None:
-    """The ``omp.loop_nest`` of the region's one ``omp.wsloop``, if the region is
-    that loop and its terminator and the loop has no other clause."""
+def _loop_nests(parallel: ir.Operation) -> list[ir.Operation] | None:
+    """The ``omp.loop_nest`` ops of the region's ``omp.wsloop`` ops, if the region
+    has only those and its terminator and the loops have no other clause."""
     blocks = list(parallel.regions[0].blocks)
     if len(blocks) != 1 or len(blocks[0].arguments):
         return None
-    ops = [op.operation for op in blocks[0].operations]
-    loops = [op for op in ops if op.name == "omp.wsloop"]
-    if len(loops) != 1 or [op.name for op in ops] != ["omp.wsloop", "omp.terminator"]:
-        return None
-    wsloop = loops[0]
-    if len(list(wsloop.operands)):
+    *loops, _ = [op.operation for op in blocks[0].operations]
+    nests = [_loop_nest(op) if op.name == "omp.wsloop" else None for op in loops]
+    return nests if nests and all(nest is not None for nest in nests) else None
+
+
+def _loop_nest(wsloop: ir.Operation) -> ir.Operation | None:
+    if has_clauses(wsloop):
         return None
     inner = [op.operation for op in wsloop.regions[0].blocks[0].operations]
     if len(inner) != 1 or inner[0].name != "omp.loop_nest":
@@ -57,16 +61,25 @@ def _loop_nest(parallel: ir.Operation) -> ir.Operation | None:
     return nest
 
 
+def _bounds(nest: ir.Operation) -> list[tuple[ir.Value, ir.Value, ir.Value]]:
+    """(lower, upper, step) of each dim."""
+    values = list(nest.operands)
+    rank = len(values) // 3
+    return list(
+        zip(values[:rank], values[rank : 2 * rank], values[2 * rank :], strict=True)
+    )
+
+
 @transform_op(modifies_payload=True)
 class SerialSingleIterationsOp(
     HelionTransformDialect.Operation, name="serial_single_iterations"
 ):
     """Version each clause-free ``omp.parallel`` whose region is one
     ``omp.wsloop`` over runtime bounds (defined outside the region, not all
-    constants) and whose loop body is one block: ``scf.if (some dim has more
-    than one iteration)`` the parallel region, else its body in a serial
-    ``scf.for`` nest. Other parallel ops, loops with clauses, and inclusive
-    bounds are left as they are."""
+    constants), or several (``merge_parallel_regions``), and whose loop bodies
+    are one block each: ``scf.if (some dim of a loop has more than one iteration)``
+    the parallel region, else the bodies in serial ``scf.for`` nests. Other
+    parallel ops, loops with clauses, and inclusive bounds are left as they are."""
 
     target: ext.Operand[transform.AnyOpType]
 
@@ -83,30 +96,23 @@ class SerialSingleIterationsOp(
 
 
 def _serialize_single_iteration(parallel: ir.Operation) -> None:
-    # Clauses (operands, or attributes past operandSegmentSizes) are left.
-    names = [getattr(attr, "name", attr) for attr in parallel.attributes]
-    if len(list(parallel.operands)) or set(names) - {"operandSegmentSizes"}:
+    if has_clauses(parallel):
         return
-    nest = _loop_nest(parallel)
-    if nest is None:
+    nests = _loop_nests(parallel)
+    if nests is None:
         return
-    operands = list(nest.operands)
-    rank = len(operands) // 3
-    if rank == 0 or len(operands) != 3 * rank:
+    values = [value for nest in nests for value in nest.operands]
+    if any(is_within(value, parallel) for value in values):
         return
-    lower, upper, step = (
-        operands[:rank],
-        operands[rank : 2 * rank],
-        operands[2 * rank :],
-    )
-    if any(is_within(value, parallel) for value in operands):
+    if all(_constant(value) for value in values):
         return
-    if all(_constant(value) for value in operands):
-        return
+    bounds = [dim for nest in nests for dim in _bounds(nest)]
+    if len(nests) > 1 and any(starmap(_many, bounds)):
+        return  # (never serial: no copy of the loops' bodies to fold away)
     location = parallel.location
     with ir.InsertionPoint(parallel), location:
         condition = None
-        for lo, hi, st in zip(lower, upper, step, strict=True):
+        for lo, hi, st in bounds:
             # More than one iteration: hi - lo > st (steps are positive).
             span = arith.subi(hi, lo)
             many = arith.cmpi(arith.CmpIPredicate.sgt, span, st)
@@ -118,12 +124,30 @@ def _serialize_single_iteration(parallel: ir.Operation) -> None:
     with ir.InsertionPoint(branch.then_block), location:
         parallel.clone()
         scf.YieldOp([])
-    # The serial version: the loop's own body, moved into a scf.for nest.
-    body = nest.regions[0].blocks[0]
+    # The serial version: each loop's own body, moved into a scf.for nest.
     with ir.InsertionPoint(branch.else_block), location:
-        end = scf.YieldOp([])
+        last = scf.YieldOp([])
+    for nest in nests:
+        _serial_nest(nest, last, location)
+    parallel.erase()
+
+
+def _many(lower: ir.Value, upper: ir.Value, step: ir.Value) -> bool:
+    """Whether a dim has more than one iteration whatever the runtime sizes."""
+    if not all(_constant(value) for value in (lower, upper, step)):
+        return False
+    lo, hi, st = (
+        ir.IntegerAttr(value.owner.attributes["value"]).value
+        for value in (lower, upper, step)
+    )
+    return hi - lo > st
+
+
+def _serial_nest(nest: ir.Operation, end: ir.OpView, location: ir.Location) -> None:
+    """``nest``'s body, moved into a ``scf.for`` nest before ``end``."""
+    body = nest.regions[0].blocks[0]
     ivs = []
-    for lo, hi, st in zip(lower, upper, step, strict=True):
+    for lo, hi, st in _bounds(nest):
         with ir.InsertionPoint(end), location:
             loop = scf.ForOp(lo, hi, st)
         with ir.InsertionPoint(loop.body), location:
@@ -135,7 +159,6 @@ def _serialize_single_iteration(parallel: ir.Operation) -> None:
         if op.operation.name == "omp.yield":
             continue
         op.operation.move_before(end.operation)
-    parallel.erase()
 
 
 def serial_single_iterations(target: ir.Value) -> SerialSingleIterationsOp:

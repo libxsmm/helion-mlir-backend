@@ -194,6 +194,9 @@ Pipeline:
   - schedule: "helion_transforms.py[gen=split_copies]"
   - schedule: "helion_transforms.py[gen=split_transfers]"
   - schedule: "omp.py[gen=parallelize]"
+  ## Consecutive grids (hl.barrier phases) of a kernel with a runtime size: one parallel
+  ## region, a barrier between the loops instead of a join and a start of the threads.
+  - schedule: "helion_transforms.py[gen=merge_parallel_regions]"
   ## A grid of runtime extent with one tile runs without starting the threads.
   - schedule: "helion_transforms.py[gen=serial_single_iterations]"
   ## A fresh output's pages faulted in by each thread in a contiguous slice before
