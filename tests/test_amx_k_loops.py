@@ -138,8 +138,10 @@ CASES = {
 }
 
 
-def _case(name: str) -> tuple[helion.Kernel, list[object], Tensor]:
-    m, k, n, panel, block_sizes, pairs_chunked, pairs_even = CASES[name]
+def _case(
+    name: str, cases: dict | None = None
+) -> tuple[helion.Kernel, list[object], Tensor]:
+    m, k, n, panel, block_sizes, pairs_chunked, pairs_even = (cases or CASES)[name]
     kernel = helion.kernel(
         _matmul_prepacked_vnni,
         backend="mlir",
@@ -160,6 +162,26 @@ def _case(name: str) -> tuple[helion.Kernel, list[object], Tensor]:
         hl.constexpr(pairs_even),
     ]
     return kernel, args, a.float() @ w.float().T
+
+
+# Several panels per tile: the panel dot's accumulator is (M, P, N), lighthouse puts
+# the AMX register tile on (P, N), and upstream's AMX rewrite takes the panel dim as the
+# rows, wrong results (NaN among them) wherever P is a multiple of 16.
+# normalize_amx_contractions keeps such contractions off AMX. The smallest such shapes.
+MULTI_PANEL_CASES = {
+    "panels_16": (32, 64, 512, 32, [16, 16, 32, 32], 32, 32),
+    "panels_32": (32, 64, 1024, 32, [16, 32, 32, 32], 32, 32),
+}
+
+
+@amx_host_only
+@pytest.mark.parametrize("name", list(MULTI_PANEL_CASES))
+def test_several_panels_per_tile_match_reference(name: str) -> None:
+    """Tiles of 16 or 32 panels."""
+    kernel, args, expected = _case(name, MULTI_PANEL_CASES)
+    out = kernel(*args).reshape(expected.shape)
+    error = (out.float() - expected).abs().max() / expected.abs().max()
+    assert error.item() < 1e-2
 
 
 @amx_host_only

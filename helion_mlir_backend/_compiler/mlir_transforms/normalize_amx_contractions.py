@@ -20,9 +20,15 @@ three); there may be several of each kind.
   decides it, for bf16 (factor 2): both inputs of rank 3 or more, the same K
   dim innermost in both, the LHS's second innermost dim the RHS's third
   innermost one and a K dim, the RHS's second innermost dim parallel, and a
-  static innermost size of 2 in both. The rewrite reads these maps itself; an
-  ``(N, M)`` accumulator is swapped as below, any other kept (e.g. KernelBench
-  level 2's 37, ``mcv,bcnv->mbn``, whose accumulator ends in ``(N, N)``).
+  static innermost size of 2 in both. The rewrite reads the input maps
+  itself, but takes the accumulator's two innermost dims as its ``M x N``
+  rows. An ``(N, M)`` accumulator is swapped as below. An accumulator is kept
+  if it ends in an N dim, has an M dim, and every dim between its innermost M
+  dim and that N dim is statically 1: ``(M, N)``, or the CPU helpers' panel
+  dot ``mcv,bcnv->mbn`` at one panel per tile (``(M, 1, N)``). Any other is
+  kept off AMX: with several panels (``(M, P, N)``, ``P > 1``) lighthouse puts
+  the AMX register tile on ``(P, N)`` and the rewrite reads the panel dim as
+  the rows, a silent miscompile wherever ``P`` is a multiple of 16.
 - **Flat**, deciding per operand from its two innermost dims (all the rewrite
   reads): LHS ``(M, K)``, RHS ``(K, N)`` and accumulator ``(M, N)`` are kept;
   LHS ``(K, M)``, RHS ``(N, K)`` are transposed (the two innermost dims
@@ -105,6 +111,19 @@ def _is_vnni(op: ir.OpView, dims: list[list[int]], kinds: dict) -> bool:
     return shapes[0][-1] == shapes[1][-1] == _VNNI_FACTOR
 
 
+def _is_m_by_n_accumulator(op: ir.OpView, acc: list[int], kinds: dict) -> bool:
+    """The accumulator ends in an N dim, has an M dim, and every dim between its
+    innermost M dim and that N dim has the static size 1 (the rewrite then sees
+    ``M x N`` rows)."""
+    if kinds[acc[-1]] != "N":
+        return False
+    m_positions = [i for i, dim in enumerate(acc) if kinds[dim] == "M"]
+    if not m_positions:
+        return False
+    shape = ir.ShapedType(op.operands[2].type).shape
+    return all(shape[i] == 1 for i in range(m_positions[-1] + 1, len(acc) - 1))
+
+
 def _actions(op: ir.OpView) -> list[str] | None:
     """What to do with each operand (LHS, RHS, accumulator), ``_KEEP`` or
     ``_SWAP`` (its two innermost dims); ``None``: keep the contraction off AMX."""
@@ -117,7 +136,11 @@ def _actions(op: ir.OpView) -> list[str] | None:
     kinds = _kinds(dims, maps[0].n_dims)
     pairs = [tuple(kinds[d] for d in operand[-2:]) for operand in dims]
     if _is_vnni(op, dims, kinds):
-        return [_KEEP, _KEEP, _SWAP if pairs[2] == ("N", "M") else _KEEP]
+        if pairs[2] == ("N", "M"):
+            return [_KEEP, _KEEP, _SWAP]
+        if _is_m_by_n_accumulator(op, dims[2], kinds):
+            return [_KEEP, _KEEP, _KEEP]
+        return None
     expected = (("M", "K"), ("K", "N"), ("M", "N"))
     actions = []
     for pair, want in zip(pairs, expected, strict=True):

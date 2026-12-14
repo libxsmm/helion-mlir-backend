@@ -279,16 +279,25 @@ VNNI = _VNNI_CONTRACT.format(
     rhs="k, n, v",
     out="m, n",
 )
-# KernelBench level 2's 37 (``mcv,bcnv->mbn``): the accumulator ends in (N, N).
-VNNI_MBN = _VNNI_CONTRACT.format(
-    a="32x16x2",
-    b="2x16x64x2",
-    c="32x2x64",
-    dims="m, b, n, c, v",
-    lhs="m, c, v",
-    rhs="b, c, n, v",
-    out="m, b, n",
-)
+
+
+# The CPU helpers' panel dot (``mcv,bcnv->mbn``): the accumulator ends in
+# (N, N), the panel dim and the panel's columns. One panel per tile: kept on
+# AMX (``(M, 1, N)``); several: kept off, as the rewrite would take the panel
+# dim as the AMX rows (miscompiled with 16 panels per tile).
+def _vnni_mbn(panels: int) -> str:
+    return _VNNI_CONTRACT.format(
+        a="32x16x2",
+        b=f"{panels}x16x64x2",
+        c=f"32x{panels}x64",
+        dims="m, b, n, c, v",
+        lhs="m, c, v",
+        rhs="b, c, n, v",
+        out="m, b, n",
+    )
+
+
+VNNI_MBN = _vnni_mbn(1)
 # A transposed accumulator of a VNNI contraction.
 VNNI_ACC_NM = _VNNI_CONTRACT.format(
     a="32x16x2",
@@ -372,8 +381,20 @@ def test_normalize_amx_contractions_vnni_accumulator_n_by_m() -> None:
         # A batch dim innermost in the accumulator: (m, n, b).
         _contract("d3, d0, d2", "d3, d2, d1", "d0, d1, d3", "2x32x32;2x32x64;32x64x2"),
         SPLIT_K,
+        # The panel dot with several panels per tile: the accumulator's two
+        # innermost dims are both N dims.
+        _vnni_mbn(2),
+        _vnni_mbn(16),
     ],
-    ids=["decode", "bmv", "batch_inner_lhs", "batch_inner_acc", "split_k"],
+    ids=[
+        "decode",
+        "bmv",
+        "batch_inner_lhs",
+        "batch_inner_acc",
+        "split_k",
+        "vnni_mbn_2_panels",
+        "vnni_mbn_16_panels",
+    ],
 )
 def test_normalize_amx_contractions_keeps_others_off_amx(source: str) -> None:
     """Layouts the transform cannot normalize are marked to be kept off AMX
