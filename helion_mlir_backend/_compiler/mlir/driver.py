@@ -40,6 +40,8 @@ from .support.debug import PIPELINE_CONFIG_KEY
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Hashable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from helion._compiler.compile_environment import CompileEnvironment
@@ -1240,3 +1242,91 @@ def prepared_call(
         fallback,
         ties,
     )
+
+
+def prepared_sequence(
+    calls: Sequence[
+        tuple[
+            Callable[..., object],
+            Sequence[Hashable],
+            Hashable | None,
+            Callable[..., object] | None,
+        ]
+    ],
+    held: Mapping[Hashable, object],
+    varying: Sequence[Hashable],
+    results: Sequence[Hashable],
+) -> Callable[..., tuple[object, ...]]:
+    """One function of the ``varying`` values that runs ``calls`` in order and
+    returns the tuple of ``results``: what a caller's loop over them does,
+    without Python between two native calls.
+
+    Values have names. A call ``(function, arguments, result, fallback)`` reads
+    the values named in ``arguments`` and names its result (``None``: dropped;
+    a name may be set again). ``held`` are the values that stay the same.
+    That every name read has a value by then is checked here, once
+    (``ValueError``).
+
+    ``function`` is any callable; a :func:`prepared_call` runs natively, and
+    checks what it always checks on every call. Where it can't run (a tensor it
+    isn't prepared for, no plan yet, native calls turned off) ``fallback``, or
+    with ``None`` its own, takes the same arguments, and the sequence goes on
+    with its result. An exception of a call ends the sequence and is raised;
+    what earlier calls wrote in place stays written. Signals (Ctrl-C) are only
+    seen after the whole sequence, or when a call runs Python code."""
+    slots: dict[Hashable, int] = {}
+
+    def slot(name: Hashable) -> int:
+        return slots.setdefault(name, len(slots))
+
+    known = set(held)
+    for name in varying:
+        if name in known:
+            raise ValueError(f"prepared sequence: {name!r} is set twice")
+        known.add(name)
+    for number, (_, arguments, result, _) in enumerate(calls):
+        for name in arguments:
+            if name not in known:
+                raise ValueError(
+                    f"prepared sequence: call {number} reads {name!r}, which has no "
+                    "value yet"
+                )
+        if result is not None:
+            known.add(result)
+    for name in results:
+        if name not in known:
+            raise ValueError(f"prepared sequence: the result {name!r} has no value")
+
+    fixed = [slot(name) for name in held]
+    inputs = [slot(name) for name in varying]
+    wired = tuple(
+        (
+            function,
+            tuple(slot(name) for name in arguments),
+            -1 if result is None else slot(result),
+            fallback,
+        )
+        for function, arguments, result, fallback in calls
+    )
+    outputs = [slot(name) for name in results]
+    values = (*held.values(), *(None for _ in range(len(slots) - len(fixed))))
+    # Also while native calls are off: it then takes the fallbacks, and runs
+    # natively once they are on again.
+    module = native.module() or native.loaded_module()
+    if module is not None:
+        return module.PreparedSequence(values, wired, inputs, outputs)
+
+    # Without the extension there are no prepared calls, so no fallback to take.
+    def run(*args: object) -> tuple[object, ...]:
+        if len(args) != len(inputs):
+            raise TypeError(f"the sequence takes {len(inputs)} positional arguments")
+        table = list(values)
+        for i, arg in zip(inputs, args, strict=True):
+            table[i] = arg
+        for function, arguments, result, _ in wired:
+            value = function(*(table[i] for i in arguments))
+            if result >= 0:
+                table[result] = value
+        return tuple(table[i] for i in outputs)
+
+    return run

@@ -981,6 +981,227 @@ def test_prepared_call_rejects_views_that_change_the_size() -> None:
     assert len(calls) == 2
 
 
+# -- prepared sequences ------------------------------------------------------
+
+
+def _add_call(rows: int, cols: int, fallback):
+    """``a + b`` of ``[rows, cols]`` as a prepared call of both."""
+    x, y = torch.randn(rows, cols), torch.randn(rows, cols)
+    bound = add_rows_into.bind((x, y))
+    return helion_mlir_backend.prepared_call(bound, (x, y), [0, 1], fallback), bound
+
+
+def test_prepared_sequence_runs_its_calls_in_order() -> None:
+    refused: list[str] = []
+    add, bound = _add_call(48, 8, lambda *_: refused.append("own"))
+
+    def whole(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        refused.append("sequence")
+        return bound(a.contiguous(), b.contiguous())
+
+    halve = lambda t: t / 2  # noqa: E731  (any callable)
+    y = torch.randn(48, 8)
+    run = helion_mlir_backend.prepared_sequence(
+        [
+            (add, ("x", "y"), "h", whole),
+            (halve, ("h",), "h", None),
+            (add, ("h", "x"), "out", whole),
+        ],
+        {"y": y},
+        ["x"],
+        ["out", "h"],
+    )
+
+    def expected(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        h = (x + y) / 2
+        return h + x, h
+
+    for step in range(3):  # the first call has no plan: the fallback makes it
+        x = torch.randn(48, 8)
+        before = add.native_calls
+        out, h = run(x)
+        assert torch.equal(out, expected(x)[0]) and torch.equal(h, expected(x)[1])
+        # (a call's fallback records the plan, so the second one is native)
+        assert add.native_calls == before + (2 if step else 1)
+    assert refused == ["sequence"]
+    # A strided x: both calls that read it refuse, the sequence goes on.
+    x = torch.randn(8, 48).t()
+    out, h = run(x)
+    assert torch.equal(out, expected(x)[0]) and torch.equal(h, expected(x)[1])
+    assert refused == ["sequence"] * 3
+    # Held tensors are checked per call, as in a call alone.
+    y.set_(torch.randn(8, 48).t())
+    x = torch.randn(48, 8)
+    assert torch.equal(run(x)[0], expected(x)[0])
+    assert refused == ["sequence"] * 4
+
+
+def test_prepared_sequence_takes_a_calls_own_fallback() -> None:
+    marker = object()
+    add, bound = _add_call(56, 8, lambda *_: marker)
+    run = helion_mlir_backend.prepared_sequence(
+        [(add, ("x", "x2"), "out", None)], {}, ["x", "x2"], ["out"]
+    )
+    x, y = torch.randn(56, 8), torch.randn(56, 8)
+    assert run(x, y)[0] is marker
+    bound(x, y)  # plans
+    assert torch.equal(run(x, y)[0], x + y)
+    assert run(x.double(), y)[0] is marker
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_prepared_sequence_raises_a_calls_error(monkeypatch, missing: bool) -> None:
+    import sys
+
+    seen: list[object] = []
+
+    def fail(value: object) -> None:
+        seen.append(value)
+        raise LookupError("in the middle")
+
+    if missing:  # no extension: the Python loop
+        monkeypatch.setattr(native, "_loaded", [None])
+    held = object()
+    run = helion_mlir_backend.prepared_sequence(
+        [
+            (lambda a: [a], ("a",), "b", None),
+            (fail, ("b",), None, None),
+            (seen.append, ("held",), None, None),
+        ],
+        {"held": held},
+        ["a"],
+        ["b"],
+    )
+    count = sys.getrefcount(held)
+    for _ in range(3):
+        with pytest.raises(LookupError, match="in the middle"):
+            run(1)
+    assert seen == [[1]] * 3  # the call after the failing one never ran
+    assert sys.getrefcount(held) == count
+    with pytest.raises(TypeError, match="1 positional"):
+        run()
+
+
+def test_prepared_sequence_follows_the_switch(native_switch) -> None:
+    add, bound = _add_call(64, 8, lambda a, b: bound(a, b))
+    run = helion_mlir_backend.prepared_sequence(
+        [(add, ("x", "y"), "out", None)], {}, ["x", "y"], ["out"]
+    )
+    x, y = torch.randn(64, 8), torch.randn(64, 8)
+    run(x, y)
+    assert torch.equal(run(x, y)[0], x + y)
+    before = add.native_calls
+    native_switch(False)
+    assert torch.equal(run(x, y)[0], x + y)
+    assert add.native_calls == before
+
+
+def test_prepared_sequence_made_while_off(native_switch) -> None:
+    # Regression: made while native calls were off, the sequence dropped its
+    # fallbacks and never ran natively afterwards.
+    taken: list[str] = []
+    add, bound = _add_call(72, 8, lambda *_: taken.append("own"))
+
+    def whole(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        taken.append("sequence")
+        return bound(a, b)
+
+    x, y = torch.randn(72, 8), torch.randn(72, 8)
+    bound(x, y)  # plans
+    native_switch(False)
+    run = helion_mlir_backend.prepared_sequence(
+        [(add, ("x", "y"), "out", whole)], {}, ["x", "y"], ["out"]
+    )
+    before = add.native_calls
+    assert torch.equal(run(x, y)[0], x + y)
+    assert taken == ["sequence"] and add.native_calls == before
+    native_switch(True)
+    assert torch.equal(run(x, y)[0], x + y)
+    assert taken == ["sequence"] and add.native_calls == before + 1
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize(
+    ("calls", "held", "varying", "results"),
+    [
+        ([(print, ("late",), None, None), (print, (), "late", None)], {}, [], []),
+        ([(print, ("a",), None, None)], {}, [], []),
+        ([], {"a": 1}, ["a"], []),
+        ([], {}, ["a", "a"], []),
+        ([], {}, ["a"], ["b"]),
+    ],
+)
+def test_prepared_sequence_checks_its_wiring(
+    monkeypatch, missing: bool, calls, held, varying, results
+) -> None:
+    if missing:  # no extension: the Python loop
+        monkeypatch.setattr(native, "_loaded", [None])
+    with pytest.raises(ValueError, match="prepared sequence: .*'(a|b|late)'"):
+        helion_mlir_backend.prepared_sequence(calls, held, varying, results)
+
+
+def test_prepared_sequence_checks_the_number_of_arguments() -> None:
+    """A prepared call given another number would take its fallback every time."""
+    add, _ = _add_call(40, 8, lambda *_: None)
+    with pytest.raises(ValueError, match="1 arguments, not the prepared call's 2"):
+        helion_mlir_backend.prepared_sequence(
+            [(add, ("x",), "out", None)], {}, ["x"], ["out"]
+        )
+
+
+def test_prepared_sequence_is_collected() -> None:
+    import gc
+    import weakref
+
+    class Node:
+        def __call__(self) -> int:
+            return 1
+
+    node = Node()
+    node.run = helion_mlir_backend.prepared_sequence(
+        [(node, (), "a", None)], {}, [], ["a"]
+    )
+    assert node.run() == (1,)
+    gone = weakref.ref(node)
+    del node
+    gc.collect()
+    assert gone() is None
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_layer_of_prepared_calls_is_collected(planned: bool) -> None:
+    """The layer holds the sequence, this a prepared call, and this a fallback and
+    bound weights of the layer."""
+    import gc
+    import weakref
+
+    class Layer:
+        def __init__(self) -> None:
+            self.weight = torch.randn(24, 8)
+            x = torch.randn(24, 8)
+            self.bound = add_rows_into.bind((x, self.weight))
+            self.add = helion_mlir_backend.prepared_call(
+                self.bound, (x, self.weight), [0], self.general
+            )
+            self.run = helion_mlir_backend.prepared_sequence(
+                [(self.add, ("x",), "out", self.general)], {}, ["x"], ["out"]
+            )
+
+        def general(self, x: torch.Tensor) -> torch.Tensor:
+            return self.bound(x, self.weight)
+
+    layer = Layer()
+    for _ in range(2 * planned):
+        x = torch.randn(24, 8)
+        assert torch.equal(layer.run(x)[0], x + layer.weight)
+    assert layer.add.native_calls >= planned
+    gone, weight = weakref.ref(layer), weakref.ref(layer.weight)
+    del layer
+    gc.collect()
+    assert gone() is None
+    assert weight() is None
+
+
 # -- the host-code check -------------------------------------------------------
 
 

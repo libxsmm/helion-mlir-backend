@@ -10,7 +10,9 @@ and argument packing natively:
   of the plan its first call recorded (``driver``), skipping the host
   generator;
 - ``PreparedRun``: a KernelRun with its other arguments bound
-  (``driver.prepared_call``).
+  (``driver.prepared_call``);
+- ``PreparedSequence``: several of them run in one call
+  (``driver.prepared_sequence``).
 
 All take the unchanged general path for anything they don't handle exactly.
 
@@ -125,6 +127,12 @@ def module() -> ModuleType | None:
                 _loaded.append(None)
             refresh_allocator()
     return _loaded[0]
+
+
+def loaded_module() -> ModuleType | None:
+    """The extension module if this process has it, also while the native paths
+    are off; nothing is built."""
+    return _loaded[0] if _loaded else None
 
 
 def load_error() -> str | None:

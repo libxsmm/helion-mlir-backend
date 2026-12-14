@@ -637,12 +637,35 @@ int KernelRun_init(KernelRun* self, PyObject* args, PyObject*) {
   return 0;
 }
 
+int KernelRun_traverse(KernelRun* self, visitproc visit, void* arg) {
+  Py_VISIT(self->general);
+  Py_VISIT(self->planner);
+  Py_VISIT(self->entry);
+  Py_VISIT(self->hooks);
+  if (self->plan)
+    for (auto& p : self->plan->params) {
+      Py_VISIT(p.value);
+      Py_VISIT(p.cells);
+    }
+  return 0;
+}
+
+// Afterwards a call raises (general is null) and no prepared call runs the plan.
+int KernelRun_clear(KernelRun* self) {
+  Plan* plan = self->plan;
+  self->plan = nullptr;
+  self->state = kNoPlan;
+  Py_CLEAR(self->general);
+  Py_CLEAR(self->planner);
+  Py_CLEAR(self->entry);
+  Py_CLEAR(self->hooks);
+  free_plan(plan);
+  return 0;
+}
+
 void KernelRun_dealloc(KernelRun* self) {
-  Py_XDECREF(self->general);
-  Py_XDECREF(self->planner);
-  Py_XDECREF(self->entry);
-  Py_XDECREF(self->hooks);
-  free_plan(self->plan);
+  PyObject_GC_UnTrack(self);
+  KernelRun_clear(self);
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -1131,11 +1154,25 @@ struct PreparedRun {
 
 PyTypeObject PreparedRunType = {PyVarObject_HEAD_INIT(nullptr, 0)};
 
+int PreparedRun_traverse(PreparedRun* self, visitproc visit, void* arg) {
+  Py_VISIT(self->run);
+  Py_VISIT(self->bound);
+  Py_VISIT(self->args);
+  Py_VISIT(self->fallback);
+  return 0;
+}
+
+int PreparedRun_clear(PreparedRun* self) {
+  Py_CLEAR(self->run);
+  Py_CLEAR(self->bound);
+  Py_CLEAR(self->args);
+  Py_CLEAR(self->fallback);
+  return 0;
+}
+
 void PreparedRun_dealloc(PreparedRun* self) {
-  Py_XDECREF(reinterpret_cast<PyObject*>(self->run));
-  Py_XDECREF(self->bound);
-  Py_XDECREF(self->args);
-  Py_XDECREF(self->fallback);
+  PyObject_GC_UnTrack(self);
+  PreparedRun_clear(self);
   delete self->varying;
   delete self->views;
   delete self->result_sizes;
@@ -1182,27 +1219,41 @@ bool validate(const PreparedRun* self) {
           numel(planned) == numel(*self->result_sizes);
 }
 
-PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs) {
-  HANDLE_TH_ERRORS
+// Runs the prepared call natively for the varying arguments ``v``. Returns a new
+// reference, or nullptr with ``fallback`` set if the call must take the fallback
+// (nullptr without it: a Python error).
+PyObject* run_prepared(PreparedRun* self, PyObject* const* v, size_t count, bool& fallback) {
   const auto& varying = *self->varying;
   KernelRun* run = self->run;
-  bool native = g_enabled && run->state == kPlanned && !(kwargs && PyDict_Size(kwargs)) &&
-      PyTuple_GET_SIZE(vargs) == static_cast<Py_ssize_t>(varying.size());
-  if (native) {
-    PyObject* current = PyObject_GetAttr(self->bound, g_run);
-    if (!current) return nullptr;
-    native = current == reinterpret_cast<PyObject*>(run);
-    Py_DECREF(current);
+  fallback = false;
+  if (!initialized(self->fallback, "PreparedRun")) return nullptr;
+  fallback = true;
+  if (!g_enabled || run->state != kPlanned || count != varying.size()) return nullptr;
+  PyObject* current = PyObject_GetAttr(self->bound, g_run);
+  if (!current) {
+    fallback = false;
+    return nullptr;
   }
-  if (native && self->valid < 0) self->valid = validate(self);
-  if (native && self->valid) {
-    const Py_ssize_t nargs = PyTuple_GET_SIZE(self->args);
-    std::vector<PyObject*> array(nargs);
-    for (Py_ssize_t i = 0; i < nargs; ++i) array[i] = PyTuple_GET_ITEM(self->args, i);
-    for (size_t k = 0; k < varying.size(); ++k) array[varying[k]] = PyTuple_GET_ITEM(vargs, k);
+  const bool same = current == reinterpret_cast<PyObject*>(run);
+  Py_DECREF(current);
+  if (!same) return nullptr;
+  if (self->valid < 0) self->valid = validate(self);
+  if (!self->valid) return nullptr;
+  const Py_ssize_t nargs = PyTuple_GET_SIZE(self->args);
+  std::vector<PyObject*> array(nargs);
+  for (Py_ssize_t i = 0; i < nargs; ++i) array[i] = PyTuple_GET_ITEM(self->args, i);
+  for (size_t k = 0; k < varying.size(); ++k) array[varying[k]] = v[k];
+  return run_plan(run, array.data(), nargs, self->views, self->result_sizes, fallback,
+                  self->ties);
+}
+
+PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs) {
+  HANDLE_TH_ERRORS
+  if (!initialized(self->fallback, "PreparedRun")) return nullptr;
+  if (!(kwargs && PyDict_Size(kwargs))) {
     bool fallback;
-    PyObject* result = run_plan(run, array.data(), nargs, self->views, self->result_sizes,
-                                fallback, self->ties);
+    PyObject* result =
+        run_prepared(self, &PyTuple_GET_ITEM(vargs, 0), PyTuple_GET_SIZE(vargs), fallback);
     if (result || !fallback) return result;
   }
   return PyObject_Call(self->fallback, vargs, kwargs);
@@ -1210,6 +1261,7 @@ PyObject* PreparedRun_call(PreparedRun* self, PyObject* vargs, PyObject* kwargs)
 }
 
 PyObject* PreparedRun_native_calls(PreparedRun* self, void*) {
+  if (!initialized(self->run, "PreparedRun")) return nullptr;
   return PyLong_FromUnsignedLongLong(self->run->native_calls);
 }
 
@@ -1262,7 +1314,7 @@ PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
     if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "prepare: bad ties");
     return nullptr;
   }
-  auto* out = PyObject_New(PreparedRun, &PreparedRunType);
+  auto* out = PyObject_GC_New(PreparedRun, &PreparedRunType);
   if (!out) return nullptr;
   for (PyObject* o : {reinterpret_cast<PyObject*>(self), bound, args, fallback}) Py_INCREF(o);
   out->run = self;
@@ -1274,7 +1326,195 @@ PyObject* KernelRun_prepare(KernelRun* self, PyObject* a) {
   out->result_sizes = result_sizes == Py_None ? nullptr : new Ints(std::move(sizes));
   out->ties = new std::vector<Tie>(std::move(ties));
   out->valid = -1;
+  PyObject_GC_Track(out);
   return reinterpret_cast<PyObject*>(out);
+}
+
+// --------------------------------------------------------------------------
+// PreparedSequence: calls run one after another over a table of values (slots):
+// held ones, the call's own arguments and results of earlier calls. That every slot a
+// call reads has a value by then is the maker's part (driver.prepared_sequence); each
+// PreparedRun checks its arguments on every call, as when called alone.
+
+struct SequenceCall {
+  PyObject* call;        // a PreparedRun, or any callable
+  PyObject* fallback;    // fallback(*args) if a PreparedRun can't run; nullptr: its own
+  std::vector<int> args;  // slots
+  int result;            // slot, -1: dropped
+};
+
+struct PreparedSequence {
+  PyObject_HEAD
+  PyObject* values;  // tuple: the held values (None in other slots)
+  std::vector<SequenceCall>* calls;
+  std::vector<int>* varying;  // slots of the call's arguments
+  std::vector<int>* results;  // slots returned, as a tuple
+};
+
+PyTypeObject PreparedSequenceType = {PyVarObject_HEAD_INIT(nullptr, 0)};
+
+int PreparedSequence_traverse(PreparedSequence* self, visitproc visit, void* arg) {
+  Py_VISIT(self->values);
+  if (self->calls)
+    for (auto& c : *self->calls) {
+      Py_VISIT(c.call);
+      Py_VISIT(c.fallback);
+    }
+  return 0;
+}
+
+int PreparedSequence_clear(PreparedSequence* self) {
+  Py_CLEAR(self->values);
+  std::vector<SequenceCall>* calls = self->calls;
+  self->calls = nullptr;
+  if (calls)
+    for (auto& c : *calls) {
+      Py_XDECREF(c.call);
+      Py_XDECREF(c.fallback);
+    }
+  delete calls;
+  return 0;
+}
+
+void PreparedSequence_dealloc(PreparedSequence* self) {
+  PyObject_GC_UnTrack(self);
+  PreparedSequence_clear(self);
+  delete self->varying;
+  delete self->results;
+  Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
+}
+
+// The slots of one call, each owning a reference.
+struct Slots {
+  std::vector<PyObject*> at;
+  explicit Slots(PyObject* values) : at(PyTuple_GET_SIZE(values)) {
+    for (size_t i = 0; i < at.size(); ++i) {
+      at[i] = PyTuple_GET_ITEM(values, i);
+      Py_INCREF(at[i]);
+    }
+  }
+  ~Slots() {
+    for (PyObject* o : at) Py_DECREF(o);
+  }
+  Slots(const Slots&) = delete;
+  Slots& operator=(const Slots&) = delete;
+  void set(int slot, PyObject* owned) {
+    PyObject* old = at[slot];
+    at[slot] = owned;
+    Py_DECREF(old);
+  }
+};
+
+PyObject* PreparedSequence_call(PreparedSequence* self, PyObject* vargs, PyObject* kwargs) {
+  HANDLE_TH_ERRORS
+  if (!initialized(self->calls, "PreparedSequence")) return nullptr;
+  const auto& varying = *self->varying;
+  if ((kwargs && PyDict_Size(kwargs)) ||
+      PyTuple_GET_SIZE(vargs) != static_cast<Py_ssize_t>(varying.size())) {
+    PyErr_Format(PyExc_TypeError, "the sequence takes %zu positional arguments", varying.size());
+    return nullptr;
+  }
+  Slots slots(self->values);
+  for (size_t k = 0; k < varying.size(); ++k)
+    slots.set(varying[k], Py_NewRef(PyTuple_GET_ITEM(vargs, k)));
+  std::vector<PyObject*> args;
+  for (const SequenceCall& c : *self->calls) {
+    args.clear();
+    for (int slot : c.args) args.push_back(slots.at[slot]);
+    PyObject* call = c.call;
+    PyObject* result = nullptr;
+    if (Py_TYPE(call) == &PreparedRunType) {
+      bool fallback;
+      auto* prepared = reinterpret_cast<PreparedRun*>(call);
+      result = run_prepared(prepared, args.data(), args.size(), fallback);
+      if (!result && !fallback) return nullptr;
+      if (!result) call = c.fallback ? c.fallback : prepared->fallback;
+    }
+    if (!result) result = PyObject_Vectorcall(call, args.data(), args.size(), nullptr);
+    if (!result) return nullptr;
+    if (c.result >= 0)
+      slots.set(c.result, result);
+    else
+      Py_DECREF(result);
+  }
+  PyObject* out = PyTuple_New(self->results->size());
+  if (!out) return nullptr;
+  for (size_t k = 0; k < self->results->size(); ++k)
+    PyTuple_SET_ITEM(out, k, Py_NewRef(slots.at[(*self->results)[k]]));
+  return out;
+  END_HANDLE_TH_ERRORS
+}
+
+// Reads slot numbers below ``count``.
+bool read_slots(PyObject* seq, size_t count, std::vector<int>& out) {
+  Ints slots;
+  if (!read_ints(seq, slots)) return false;
+  for (int64_t slot : slots) {
+    if (slot < 0 || slot >= static_cast<int64_t>(count)) {
+      PyErr_Format(PyExc_ValueError, "prepared sequence: slot %lld does not exist",
+                   static_cast<long long>(slot));
+      return false;
+    }
+    out.push_back(static_cast<int>(slot));
+  }
+  return true;
+}
+
+// PreparedSequence(values, calls, varying, results): values a tuple, one per slot,
+// None where a call sets it; calls ((call, args, result, fallback or None), ...).
+PyObject* PreparedSequence_new(PyTypeObject* type, PyObject* a, PyObject* kwargs) {
+  HANDLE_TH_ERRORS
+  PyObject *values, *call_list, *varying_list, *result_list;
+  if ((kwargs && PyDict_Size(kwargs)) ||
+      !PyArg_ParseTuple(a, "O!O!OO", &PyTuple_Type, &values, &PyTuple_Type, &call_list,
+                        &varying_list, &result_list)) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "PreparedSequence: no keywords");
+    return nullptr;
+  }
+  const size_t count = PyTuple_GET_SIZE(values);
+  std::vector<int> varying, results;
+  if (!read_slots(varying_list, count, varying) || !read_slots(result_list, count, results))
+    return nullptr;
+  std::vector<SequenceCall> calls;
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(call_list); ++i) {
+    SequenceCall c;
+    PyObject* arg_slots;
+    PyObject* item = PyTuple_GET_ITEM(call_list, i);
+    if (!PyTuple_Check(item)) {
+      PyErr_SetString(PyExc_TypeError, "PreparedSequence: a call is a tuple");
+      return nullptr;
+    }
+    if (!PyArg_ParseTuple(item, "OOiO", &c.call, &arg_slots, &c.result, &c.fallback) ||
+        !read_slots(arg_slots, count, c.args))
+      return nullptr;
+    if (c.fallback == Py_None) c.fallback = nullptr;
+    if (!PyCallable_Check(c.call) || (c.fallback && !PyCallable_Check(c.fallback)) ||
+        c.result < -1 || c.result >= static_cast<int>(count)) {
+      PyErr_Format(PyExc_ValueError, "prepared sequence: bad call %zd", i);
+      return nullptr;
+    }
+    // It would take its fallback on every call.
+    if (Py_TYPE(c.call) == &PreparedRunType &&
+        reinterpret_cast<PreparedRun*>(c.call)->varying->size() != c.args.size()) {
+      PyErr_Format(PyExc_ValueError,
+                   "prepared sequence: call %zd has %zu arguments, not the prepared call's %zu",
+                   i, c.args.size(), reinterpret_cast<PreparedRun*>(c.call)->varying->size());
+      return nullptr;
+    }
+    calls.push_back(std::move(c));
+  }
+  auto* self = reinterpret_cast<PreparedSequence*>(type->tp_alloc(type, 0));
+  if (!self) return nullptr;
+  for (auto& c : calls) {
+    Py_INCREF(c.call);
+    Py_XINCREF(c.fallback);
+  }
+  self->values = Py_NewRef(values);
+  self->calls = new std::vector<SequenceCall>(std::move(calls));
+  self->varying = new std::vector<int>(std::move(varying));
+  self->results = new std::vector<int>(std::move(results));
+  return reinterpret_cast<PyObject*>(self);
+  END_HANDLE_TH_ERRORS
 }
 
 // retry(): called by the planner during a first call that records no plan for a
@@ -1348,6 +1588,16 @@ void set_type(PyTypeObject& type, const char* name, size_t size, destructor deal
   type.tp_dealloc = dealloc;
 }
 
+// The garbage collector finds cycles through the type's objects: a layer, its prepared
+// calls and their fallbacks, which hold the layer.
+template <typename T>
+void set_collected(PyTypeObject& type, int (*traverse)(T*, visitproc, void*), int (*clear)(T*)) {
+  type.tp_flags |= Py_TPFLAGS_HAVE_GC;
+  type.tp_free = PyObject_GC_Del;
+  type.tp_traverse = reinterpret_cast<traverseproc>(traverse);
+  type.tp_clear = reinterpret_cast<inquiry>(clear);
+}
+
 }  // namespace
 
 PyMODINIT_FUNC PyInit__helion_mlir_native(void) {
@@ -1359,6 +1609,7 @@ PyMODINIT_FUNC PyInit__helion_mlir_native(void) {
   EntryCallType.tp_getset = EntryCall_getset;
   set_type(KernelRunType, "_helion_mlir_native.KernelRun", sizeof(KernelRun),
            reinterpret_cast<destructor>(KernelRun_dealloc));
+  set_collected(KernelRunType, KernelRun_traverse, KernelRun_clear);
   KernelRunType.tp_new = PyType_GenericNew;
   KernelRunType.tp_init = reinterpret_cast<initproc>(KernelRun_init);
   KernelRunType.tp_call = reinterpret_cast<ternaryfunc>(KernelRun_call);
@@ -1367,20 +1618,27 @@ PyMODINIT_FUNC PyInit__helion_mlir_native(void) {
   // No tp_new: made only by KernelRun.prepare.
   set_type(PreparedRunType, "_helion_mlir_native.PreparedRun", sizeof(PreparedRun),
            reinterpret_cast<destructor>(PreparedRun_dealloc));
+  set_collected(PreparedRunType, PreparedRun_traverse, PreparedRun_clear);
   PreparedRunType.tp_call = reinterpret_cast<ternaryfunc>(PreparedRun_call);
   PreparedRunType.tp_getset = PreparedRun_getset;
+  set_type(PreparedSequenceType, "_helion_mlir_native.PreparedSequence",
+           sizeof(PreparedSequence), reinterpret_cast<destructor>(PreparedSequence_dealloc));
+  set_collected(PreparedSequenceType, PreparedSequence_traverse, PreparedSequence_clear);
+  PreparedSequenceType.tp_new = PreparedSequence_new;
+  PreparedSequenceType.tp_call = reinterpret_cast<ternaryfunc>(PreparedSequence_call);
   g_prepare_call = PyUnicode_InternFromString("prepare_call");
   g_finish_call = PyUnicode_InternFromString("finish_call");
   g_run = PyUnicode_InternFromString("_run");
   if (!g_prepare_call || !g_finish_call || !g_run) return nullptr;
   if (PyType_Ready(&EntryCallType) < 0 || PyType_Ready(&KernelRunType) < 0 ||
-      PyType_Ready(&PreparedRunType) < 0)
+      PyType_Ready(&PreparedRunType) < 0 || PyType_Ready(&PreparedSequenceType) < 0)
     return nullptr;
   PyObject* m = PyModule_Create(&module_def);
   if (!m) return nullptr;
   for (auto [name, type] : {std::pair{"EntryCall", &EntryCallType},
                             std::pair{"KernelRun", &KernelRunType},
-                            std::pair{"PreparedRun", &PreparedRunType}}) {
+                            std::pair{"PreparedRun", &PreparedRunType},
+                            std::pair{"PreparedSequence", &PreparedSequenceType}}) {
     Py_INCREF(type);
     PyModule_AddObject(m, name, reinterpret_cast<PyObject*>(type));
   }
