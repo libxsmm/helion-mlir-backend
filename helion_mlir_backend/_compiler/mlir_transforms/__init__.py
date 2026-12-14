@@ -33,6 +33,7 @@ from .lower_bf16 import lower_bf16
 from .mark_operand_packs import OPERAND_PACK_ATTR_NAME
 from .mark_operand_packs import mark_operand_packs
 from .mark_partial_writes import mark_partial_writes
+from .match_long_rows import match_long_rows
 from .match_partial_amx_tiles import match_amx_rests
 from .match_partial_amx_tiles import match_partial_amx_tiles
 from .match_scalar_contractions import match_scalar_contractions
@@ -107,6 +108,7 @@ __all__ = [
     "mark_overwritten_args",
     "mark_partial_writes",
     "match_amx_rests",
+    "match_long_rows",
     "match_partial_amx_tiles",
     "match_scalar_contractions",
     "materialize_copies",

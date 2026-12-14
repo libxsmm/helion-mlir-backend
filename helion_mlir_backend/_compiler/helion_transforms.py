@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import inspect
 from typing import TYPE_CHECKING
 
+from lighthouse.dialects.transform import transform_ext
 from lighthouse.schedule.builders import schedule_boilerplate
 import lighthouse.transform as lh_transform
 from mlir import ir
@@ -463,6 +464,22 @@ def widen_amx_register_tiles() -> ir.Module:
     with schedule_boilerplate() as (schedule, named_seq):
         funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
         ht.widen_amx_register_tiles(funcs)
+        transform.yield_()
+    return schedule
+
+
+def tile_long_rows() -> ir.Module:
+    """Schedule: every function's copies and fills of long rows as loops over pieces
+    that unroll (``match_long_rows``): unrolled whole, they are chains of writes, and
+    bufferization's time grows with the cube of a chain's length."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        with lh_transform.foreach(ht.match_long_rows(funcs)) as op:
+            sizes = transform_ext.get_tile_sizes(op)
+            loop = structured.TileUsingForOp(op, sizes=sizes).loops[0]
+            transform_ext.clear_tile_and_fuse_annotations(loop)
+            transform.yield_()
         transform.yield_()
     return schedule
 

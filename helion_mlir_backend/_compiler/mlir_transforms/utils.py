@@ -29,7 +29,7 @@ MAX_ROW_ELEMENTS = 1024
 # of all extents of ops whose vectors would exceed MAX_VECTOR_ELEMENTS.
 _TILE = 32
 # Bytes of a vector register: the contiguous run each transpose tile moves.
-_VECTOR_BYTES = 64
+VECTOR_BYTES = 64
 # Bytes of a cache line: rows of operand tiles read in place start at multiples.
 _LINE_BYTES = 64
 
@@ -405,7 +405,7 @@ def _buffer_copy_tile_sizes(op: linalg.CopyOp) -> list[int]:
     a register at a time if it's wide or of runtime size (only the last is masked then),
     with outer dims of static size as long as the row is at most a register."""
     types = [ir.MemRefType(operand.type) for operand in op.operands]
-    run = _VECTOR_BYTES * 8 // bits(types[0].element_type)
+    run = VECTOR_BYTES * 8 // bits(types[0].element_type)
     sizes: list[int] = []
     elements: int | None = 1  # of the row, None past its end
     for dim, bound in reversed(list(enumerate(linalg_loop_bounds(op)))):
@@ -424,11 +424,11 @@ def _buffer_copy_tile_sizes(op: linalg.CopyOp) -> list[int]:
 
 def transpose_tiles(op: ir.OpView) -> dict[int, int]:
     """Tile sizes of a static transpose's loop dims reading and writing runs of
-    at least ``_VECTOR_BYTES``: its source's and result's inner dims, as far as
+    at least ``VECTOR_BYTES``: its source's and result's inner dims, as far as
     needed (others 1)."""
     bounds = linalg_loop_bounds(op)
     element_type = ir.ShapedType(op.operands[0].type).element_type
-    run = max(1, _VECTOR_BYTES * 8 // bits(element_type))
+    run = max(1, VECTOR_BYTES * 8 // bits(element_type))
     tiles: dict[int, int] = {}
     for affine_map in linalg.get_indexing_maps(op):
         need = run
