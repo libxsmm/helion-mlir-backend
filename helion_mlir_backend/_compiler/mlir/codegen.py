@@ -52,6 +52,7 @@ import mlir.ir as ir
 
 from ..targets import resolve_target
 from .analysis.signature import KernelSignature
+from .analysis.signature import view_reads_after_stores
 from .aten_bridge import AtenHelperTable
 from .build_context import BuildContext
 from .lowering import build_phase_body
@@ -280,6 +281,9 @@ class MLIRModuleBuilder:
         )
         self.context.contractions = ContractionPlan.from_graphs(
             [graph_info.graph for graph_info in self.hf.device_ir.graphs]
+        )
+        self.context.view_reads = view_reads_after_stores(
+            self.hf, self.context.signature, self.context
         )
 
 

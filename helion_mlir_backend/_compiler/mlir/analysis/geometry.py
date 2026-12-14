@@ -194,6 +194,24 @@ class KernelGeometry:
             )
         ]
 
+    def repeated_blocks(self, node: torch.fx.Node, block_ids: list[int]) -> list[int]:
+        """The ``block_ids`` of a loop node that can have more than one iteration."""
+
+        def single(bound: LoopBounds) -> bool:
+            if bound.step is None:  # a tile of the whole runtime span
+                return True
+            begin, end = map(_static_int_or_none, (bound.begin, bound.end))
+            if begin is None or end is None:
+                return False
+            return -((begin - end) // bound.step) <= 1
+
+        bounds = self.loop_bounds(node, block_ids)
+        return [
+            block_id
+            for block_id, bound in zip(block_ids, bounds, strict=True)
+            if not single(bound)
+        ]
+
 
 def is_loop_node(node: object) -> bool:
     return getattr(node, "target", None) in LOOP_TARGETS

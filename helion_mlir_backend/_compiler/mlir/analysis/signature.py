@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from dataclasses import field
+import itertools
 from typing import TYPE_CHECKING
+from typing import NamedTuple
 
 import helion.language._tracing_ops as tracing_ops
 import helion.language.memory_ops as memory_ops
@@ -32,6 +35,8 @@ from ..support.block_ids import block_id_from_key
 from ..support.block_ids import symbol_origin_info
 from ..support.errors import UnsupportedOperationError
 from ..support.index_meta import resolve_index_descriptor
+from .geometry import is_loop_node
+from .geometry import loop_block_ids
 from .tensor_effects import accessed_tensor
 from .tensor_effects import host_tensor_name
 from .tensor_effects import subgraph_ids
@@ -176,6 +181,16 @@ class ReadOrder:
     elements with it, the read must see those stores."""
     same: Mapping[str, frozenset[str]]
     """The tensors stored by a root loop that also reads this tensor."""
+    loops: Mapping[str, Mapping[str, frozenset[LoopDims]]] = field(default_factory=dict)
+    """The written tensors that earlier iterations of a nested loop stored before a
+    read of this tensor, at other elements if, for each :data:`LoopDims`, one of its
+    pairs is the same dim of both tensors' elements."""
+
+
+LoopDims = frozenset[tuple[int, int]]
+"""Dims of a read and of a stored tensor that one loop runs over alike."""
+_LoopPart = tuple[int, "str | None", int]
+"""See :func:`_loop_part`."""
 
 
 def read_order(
@@ -185,10 +200,18 @@ def read_order(
     body that runs again reads what its earlier iterations stored."""
     after: dict[str, set[str]] = {}
     same: dict[str, set[str]] = {}
+    in_loops: dict[str, dict[str, set[LoopDims]]] = {}
     written: set[str] = set()
 
     def base(name: str) -> str:
         return signature.aliases.get(name, name)
+
+    def leading(load: _Access) -> tuple[_LoopPart | None, ...]:
+        """The load's parts by dim of the tensor passed: a view's is its parameter."""
+        if load.name not in signature.aliases:
+            return load.parts
+        param = signature.refs[base(load.name)].fake
+        return load.parts[: equal_leading_dims(load.node, param, ctx)]
 
     def visit(graph_id: int, stored: set[str]) -> None:
         for node in hf.device_ir.graphs[graph_id].graph.nodes:
@@ -198,8 +221,20 @@ def read_order(
                 else:
                     after.setdefault(base(name), set()).update(written)
                     same.setdefault(base(name), set()).update(stored)
+            loops, loads, stores = _run_again(hf, node, ctx)
+            reads = {(base(load.name), leading(load)) for load in loads}
+            writes = {(base(store.name), store.parts) for store in stores}
+            for (read, parts), (other, stored_parts) in itertools.product(
+                reads, writes
+            ):
+                if read == other:
+                    continue
+                dims = _loop_dims(loops, parts, stored_parts)
+                if all(dims):
+                    in_loops.setdefault(read, {}).setdefault(other, set()).update(dims)
+                else:
+                    after.setdefault(read, set()).add(other)
             for subgraph_id in subgraph_ids(node):
-                written.update(map(base, _revisited(hf, node, subgraph_id, ctx)))
                 visit(subgraph_id, stored)
 
     for root_id in hf.device_ir.root_ids:
@@ -208,43 +243,207 @@ def read_order(
     return ReadOrder(
         {name: frozenset(names) for name, names in after.items()},
         {name: frozenset(names) for name, names in same.items()},
+        {
+            name: {other: frozenset(dims) for other, dims in others.items()}
+            for name, others in in_loops.items()
+        },
     )
 
 
-def _revisited(
-    hf: HostFunction, node: torch.fx.Node, graph_id: int, ctx: BuildContext
-) -> set[str]:
-    """The tensors a nested body stores at elements its next iteration runs over: all
-    of a ``while``'s stores, a ``for``'s stores not indexed by its block ids (``range``
-    and a nested ``hl.tile`` look alike in the device graph). An ``if`` runs once."""
-    if node.target is tracing_ops._if:
-        return set()
-    stores = [
-        (name, store)
-        for store in _program_order(hf, graph_id)
-        if (name := accessed_tensor(store)) is not None
-        and store.target is memory_ops.store
-    ]
-    if node.target is tracing_ops._while_loop:
-        return {name for name, _ in stores}
-    block_ids = list(hf.device_ir.graphs[graph_id].block_ids or ())
-    return {name for name, store in stores if not _indexed_by(store, block_ids, ctx)}
+def view_reads_after_stores(
+    hf: HostFunction, signature: KernelSignature, ctx: BuildContext
+) -> frozenset[torch.fx.Node]:
+    """The loads of a parameter's host view (``KernelSignature.aliases``) that must see
+    a store to the parameter in the same phase: they take the value the parameter has
+    at the load, not the phase's first one, which every other load of the view takes.
+    A later phase starts from the stored value."""
+    if not signature.aliases:
+        return frozenset()
+    found: set[torch.fx.Node] = set()
 
-
-def _indexed_by(store: torch.fx.Node, block_ids: list[int], ctx: BuildContext) -> bool:
-    """A store's index uses one of ``block_ids`` or a tile nested in them; an index
-    that doesn't resolve counts as not, which refuses rather than reads stale."""
-    for index in store.args[1]:
-        if index is None or isinstance(index, slice):
-            continue
-        try:
-            block_id = resolve_index_descriptor(ctx, index).block_id
-        except UnsupportedOperationError:
-            continue
-        if (
-            block_id is not None
-            and ctx.geometry.owning_block(block_id, block_ids) is not None
+    def check(load: torch.fx.Node, stores: list[torch.fx.Node]) -> None:
+        param = signature.aliases.get(accessed_tensor(load))
+        if any(
+            accessed_tensor(store) == param and not _disjoint(load, store, ctx)
+            for store in stores
         ):
+            found.add(load)
+
+    def visit(graph_id: int, stores: list[torch.fx.Node]) -> list[torch.fx.Node]:
+        """Check the graph's reads after ``stores``; these and the graph's own."""
+        for node in hf.device_ir.graphs[graph_id].graph.nodes:
+            if accessed_tensor(node) is not None:
+                if node.target is memory_ops.store:
+                    stores = [*stores, node]
+                else:
+                    check(node, stores)
+            loops, loads, again = _run_again(hf, node, ctx, signature.aliases)
+            for load, store in itertools.product(loads, again):
+                if signature.aliases.get(load.name) != store.name:
+                    continue
+                tensor = store.node.args[0].meta["val"]
+                count = equal_leading_dims(load.node, tensor, ctx)
+                if not all(
+                    any(read == stored < count for read, stored in dims)
+                    for dims in _loop_dims(loops, load.parts, store.parts)
+                ):
+                    check(load.node, [store.node])
+            branches = []
+            for subgraph_id in subgraph_ids(node):
+                if node.target is tracing_ops._if:
+                    branches.append(visit(subgraph_id, stores)[len(stores) :])
+                else:
+                    stores = visit(subgraph_id, stores)
+            stores = [*stores, *(store for branch in branches for store in branch)]
+        return stores
+
+    for phase in hf.device_ir.phases:
+        stores: list[torch.fx.Node] = []
+        for position in phase.roots:
+            stores = visit(hf.device_ir.root_ids[position], stores)
+    return frozenset(found)
+
+
+class _Access(NamedTuple):
+    """A load or store in a loop, and which part of each dim an iteration accesses."""
+
+    node: torch.fx.Node
+    name: str
+    parts: tuple[_LoopPart | None, ...]
+
+
+def _run_again(
+    hf: HostFunction,
+    node: torch.fx.Node,
+    ctx: BuildContext,
+    views: Mapping[str, str] | None = None,
+) -> tuple[list[int | None], list[_Access], list[_Access]]:
+    """The loads and the stores that the loop or ``while`` at ``node`` runs again, its
+    condition's too: an iteration's loads come after the earlier ones' stores. Before
+    them, the block ids it repeats them over (``None``: a ``while``). An ``if`` runs its
+    branches once, a loop of one iteration its body. With ``views`` (view ->
+    parameter), only the loads of views and the stores to their parameters."""
+    if node.target is tracing_ops._if or not (graph_ids := subgraph_ids(node)):
+        return [], [], []
+    loops: list[int | None] = [None]
+    if is_loop_node(node):
+        loops = ctx.geometry.repeated_blocks(node, loop_block_ids(hf, node))
+    if not loops:
+        return [], [], []
+    accesses: dict[object, list[_Access]] = {memory_ops.load: [], memory_ops.store: []}
+    params = None if views is None else set(views.values())
+    for graph_id in graph_ids:
+        for access in _program_order(hf, graph_id):
+            if (name := accessed_tensor(access)) is None:
+                continue
+            if views is not None and name not in (
+                params if access.target is memory_ops.store else views
+            ):
+                continue
+            parts = tuple(_loop_part(index, loops, ctx) for index in _indices(access))
+            accesses[access.target].append(_Access(access, name, parts))
+    return loops, accesses[memory_ops.load], accesses[memory_ops.store]
+
+
+def _loop_dims(
+    loops: list[int | None],
+    reads: tuple[_LoopPart | None, ...],
+    stores: tuple[_LoopPart | None, ...],
+) -> list[LoopDims]:
+    """For each of ``loops``, the dims of a load and of a store that it runs over in the
+    same form. If each has a pair that is the same dim of the same elements, no
+    iteration reads what an earlier one stored: the two differ in one of ``loops``,
+    and there each has its own part, or the read is ahead of the store. A loop without
+    one reads its part again after it was stored. (Only positions in a tile, ``t.index
+    + k``, have a constant, and tiles only go up: Helion takes a step for grid
+    positions alone.)"""
+    return [
+        frozenset(
+            (read_dim, stored_dim)
+            for read_dim, read in enumerate(reads)
+            for stored_dim, stored in enumerate(stores)
+            if read is not None
+            and stored is not None
+            and read[0] == loop
+            and read[:2] == stored[:2]
+            and read[2] >= stored[2]
+        )
+        for loop in loops
+    ]
+
+
+def _loop_part(
+    index: object, block_ids: list[int | None], ctx: BuildContext
+) -> _LoopPart | None:
+    """The loop of ``block_ids`` whose tile or position ``index`` is, or is a tile in,
+    the position's kind, and the constant added to it; ``None`` for any other index,
+    also one that doesn't resolve, which refuses rather than reads stale."""
+    if isinstance(index, slice):
+        return None
+    try:
+        descriptor = resolve_index_descriptor(ctx, index)
+    except UnsupportedOperationError:
+        return None
+    if descriptor.block_id is None:
+        return None
+    if descriptor.is_scalar:
+        distinct = descriptor.is_offset or descriptor.kind == "tile_id"
+        if descriptor.block_id not in block_ids or not distinct:
+            return None
+        return descriptor.block_id, descriptor.kind, descriptor.bias
+    owner = ctx.geometry.owning_block(descriptor.block_id, block_ids)
+    return None if owner is None else (owner, None, descriptor.bias)
+
+
+def _indices(access: torch.fx.Node) -> list[object]:
+    """The access's index per dim (``None`` adds an axis to the loaded value)."""
+    return [index for index in access.args[1] if index is not None]
+
+
+def equal_leading_dims(
+    load: torch.fx.Node, tensor: torch.Tensor, ctx: BuildContext
+) -> int:
+    """The number of leading dims that the loaded tensor and ``tensor``, reshapes of
+    one another, have in common."""
+    count = 0
+    for size, other in zip(load.args[0].meta["val"].shape, tensor.shape, strict=False):
+        if ctx.sizes.expr(size) != ctx.sizes.expr(other):
+            break
+        count += 1
+    return count
+
+
+def _disjoint(load: torch.fx.Node, store: torch.fx.Node, ctx: BuildContext) -> bool:
+    """Whether the load and the store, of reshapes of one tensor, share no element
+    whatever their loops' positions are: their constant positions in the dims after
+    some common leading ones are ranges of elements that don't overlap."""
+
+    def span(access: torch.fx.Node, first: int) -> tuple[int, int] | None:
+        """The elements accessed within the dims from ``first`` on."""
+        sizes = [ctx.sizes.expr(size) for size in access.args[0].meta["val"].shape]
+        if any(size.free_symbols for size in sizes[first:]):
+            return None
+        indices = _indices(access)
+        begin, end = 0, 1
+        stride = 1
+        for dim in range(len(sizes) - 1, first - 1, -1):
+            size = int(sizes[dim])
+            index = indices[dim] if dim < len(indices) else slice(None)
+            if isinstance(index, int) and -size <= index < size:
+                low = high = index % size
+            else:
+                low, high = 0, size - 1
+            begin += low * stride
+            end += high * stride
+            stride *= size
+        return begin, end
+
+    for first in range(equal_leading_dims(load, store.args[0].meta["val"], ctx) + 1):
+        spans = span(load, first), span(store, first)
+        if None in spans:
+            continue
+        (begin, end), (other_begin, other_end) = spans
+        if end <= other_begin or other_end <= begin:
             return True
     return False
 

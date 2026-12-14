@@ -68,6 +68,8 @@ class BuildContext:
     tensors: TensorState = field(default_factory=TensorState)
     effects: TensorEffects | None = None
     signature: KernelSignature | None = None
+    # Loads of a parameter's host view that must see a store to it in their phase.
+    view_reads: frozenset[torch.fx.Node] = frozenset()
     # Runtime scalar values of the current function, by ``_get_symnode`` key.
     scalars: dict[str, ir.Value] = field(default_factory=dict)
     # Nesting depth of the ``if`` branches and ``while`` loops being lowered:

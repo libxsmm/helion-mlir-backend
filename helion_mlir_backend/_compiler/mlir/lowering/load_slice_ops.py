@@ -19,6 +19,7 @@ from ..support import ValueNotFoundError
 from . import emit
 from . import indexed_access
 from . import tensor_positions
+from .host_tensor_ops import current_view
 from .padding import tile_bounds
 from .registry import lowers
 from .view_ops import reshape
@@ -42,6 +43,8 @@ def lower_load(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
     if name is not None and name in ctx.tensors:
         tensor_value = ctx.tensors.value(name)
         owned = ctx.tensors.owned(name)
+    elif node in ctx.view_reads:
+        tensor_value, owned = current_view(ctx, node)
     else:
         tensor_value = ctx.get_value(tensor_node)
         owned = {}

@@ -347,7 +347,9 @@ def test_overlaps_ignore_where_the_tensors_are_and_input_pairs() -> None:
     assert static.overlaps([5008, 9000, 5000]) == near
 
 
-_READS_AFTER_WRITES = SimpleNamespace(after={"a0": frozenset({"a2"})}, same={})
+_READS_AFTER_WRITES = SimpleNamespace(
+    after={"a0": frozenset({"a2"})}, same={}, loops={}
+)
 """A ``ReadOrder``: ``a0`` is read after ``a2`` is written."""
 
 

@@ -11,6 +11,7 @@ import ast
 import bisect
 import difflib
 from enum import IntEnum
+import functools
 from itertools import pairwise
 from itertools import starmap
 import keyword
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from ..execution import CompiledEntry
     from ..execution import EntryArg
     from ..targets import MLIRTarget
+    from .analysis.signature import LoopDims
 
 
 class Source(IntEnum):
@@ -883,7 +885,8 @@ def _reads_earlier_writes(
     if order is None:
         return False
     after = order.after.get(name, frozenset())
-    if not after:
+    loops = order.loops.get(name, {})
+    if not after and not loops:
         return False
     span = _byte_span(tensor)
     start = bisect.bisect_left(written, span, key=operator.itemgetter(0))
@@ -893,7 +896,12 @@ def _reads_earlier_writes(
             break
         near.append((other, stored))
     if not any(
-        other in after and _share_elements(tensor, stored) for other, stored in near
+        (
+            other in after
+            or (other in loops and not _same_dims(tensor, stored, loops[other]))
+        )
+        and _share_elements(tensor, stored)
+        for other, stored in near
     ):
         return False
     shared = [
@@ -916,6 +924,55 @@ def _reads_earlier_writes(
             "store in the same loop, the read can't see that store"
         ),
         alternatives=["two kernel calls, the second one reading the view"],
+    )
+
+
+def _same_dims(
+    tensor: torch.Tensor, stored: torch.Tensor, loops: frozenset[LoopDims]
+) -> bool:
+    """Whether the tensors are one block of elements, each element once, with its dims
+    in any order, and for each loop a pair of its dims is the same one of the block."""
+    return (
+        tensor.data_ptr() == stored.data_ptr()
+        and tensor.element_size() == stored.element_size()
+        and _same_dims_of_layouts(
+            tensor.shape, tensor.stride(), stored.shape, stored.stride(), loops
+        )
+    )
+
+
+@functools.lru_cache(maxsize=1024)
+def _same_dims_of_layouts(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    stored_shape: tuple[int, ...],
+    stored_strides: tuple[int, ...],
+    loops: frozenset[LoopDims],
+) -> bool:
+    """:func:`_same_dims` of tensors that start at one element: decided once for their
+    layouts, not in every call."""
+
+    def same(dim: int, other: int) -> bool:
+        return shape[dim] == stored_shape[other] and (
+            shape[dim] == 1 or strides[dim] == stored_strides[other]
+        )
+
+    dims, stored_dims = (
+        sorted(
+            (stride, size)
+            for stride, size in zip(of_strides, of_shape, strict=True)
+            if size != 1
+        )
+        for of_strides, of_shape in ((strides, shape), (stored_strides, stored_shape))
+    )
+    return (
+        dims == stored_dims
+        and all(
+            stride * size <= next_stride
+            for (stride, size), (next_stride, _) in pairwise(dims)
+        )
+        and all(stride > 0 for stride, _ in dims)
+        and all(any(starmap(same, pairs)) for pairs in loops)
     )
 
 

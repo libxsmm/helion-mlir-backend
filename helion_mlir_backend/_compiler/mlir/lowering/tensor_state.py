@@ -76,7 +76,7 @@ def owned_dims(
         index_nodes = [item for item in node.args[1] if item is not None]
         for dim in range(rank):
             index = index_nodes[dim] if dim < len(index_nodes) else slice(None)
-            candidate = _owner(ctx, index, grid_block_ids)
+            candidate = owner_of(ctx, index, grid_block_ids)
             if dim not in candidates:
                 candidates[dim] = candidate
             elif candidates[dim] != candidate:
@@ -84,9 +84,11 @@ def owned_dims(
     return {dim: owner for dim, owner in candidates.items() if owner is not None}
 
 
-def _owner(
+def owner_of(
     ctx: BuildContext, index: object, grid_block_ids: list[int]
 ) -> OwnedDim | None:
+    """The part of a dim that ``index`` gives each iteration of one of the grid's loops
+    alone, if it does."""
     if isinstance(index, slice):
         return None
     descriptor = resolve_index_descriptor(ctx, index)
