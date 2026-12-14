@@ -1,10 +1,11 @@
-"""``tile_long_rows``: copies and fills of long rows are loops over pieces before the
-register tiling stage unrolls them. Unrolled whole, they are chains of writes, and the
+"""``tile_long_rows``: copies and fills of long rows, and long elementwise ops, are
+loops over pieces before the register tiling stage unrolls them. Unrolled whole, they are chains of writes, and the
 time bufferization takes grows with the cube of a chain's length. AMX is forced on
 through lighthouse's ``TargetInfo.override``; the numeric test runs on AMX hosts only."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import helion
@@ -103,20 +104,64 @@ def test_leaves_other_copies_and_fills(source: str) -> None:
     assert _apply(source) == _parsed(source)
 
 
-def test_leaves_computations() -> None:
-    """Values computed in one op's pieces stay in registers for the next op's."""
-    source = """
-func.func @f(%a: tensor<4096xf32>, %b: tensor<4096xf32>) -> tensor<4096xf32> {
-  %r = linalg.generic {indexing_maps = [affine_map<(i) -> (i)>,
-      affine_map<(i) -> (i)>], iterator_types = ["parallel"]}
-      ins(%a : tensor<4096xf32>) outs(%b : tensor<4096xf32>) {
-  ^bb0(%x: f32, %y: f32):
-    %e = math.exp %x : f32
-    linalg.yield %e : f32
-  } -> tensor<4096xf32>
-  return %r : tensor<4096xf32>
-}
+def _elementwise(shape: str, element: str = "f32", out: str = "identity") -> str:
+    """``exp`` of a tensor, written in the order of the loops or, with ``out``
+    ``"swapped"``, with the two dims swapped."""
+    rank = shape.count("x") + 1
+    dims = [f"d{i}" for i in range(rank)]
+    written = dims if out == "identity" else [dims[1], dims[0]]
+    source = f"tensor<{shape}x{element}>"
+    sizes = shape.split("x")
+    if out == "swapped":
+        sizes.reverse()
+    result = f"tensor<{'x'.join(sizes)}x{element}>"
+    maps = ", ".join(
+        f"affine_map<({', '.join(dims)}) -> ({', '.join(d)})>" for d in (dims, written)
+    )
+    kinds = ", ".join(['"parallel"'] * rank)
+    return f"""
+func.func @f(%a: {source}, %b: {result}) -> {result} {{
+  %r = linalg.generic {{indexing_maps = [{maps}], iterator_types = [{kinds}]}}
+      ins(%a : {source}) outs(%b : {result}) {{
+  ^bb0(%x: {element}, %y: {element}):
+    %e = math.exp %x : {element}
+    linalg.yield %e : {element}
+  }} -> {result}
+  return %r : {result}
+}}
 """
+
+
+@pytest.mark.parametrize(
+    ("source", "tile"),
+    [
+        (_elementwise("128x32"), "8x32"),  # 2 vectors a row
+        (_elementwise("4096"), "256"),
+        (_elementwise("4x2048"), "256"),  # both dims in loops
+        (_elementwise("3x32x64x2", "bf16"), "4x64x2"),  # 4 vectors a row
+        (_fill("128x32", "f32"), "8x32"),
+    ],
+    ids=["2d", "1d", "wide_rows", "4d", "fill"],
+)
+def test_loops_over_long_elementwise_ops(source: str, tile: str) -> None:
+    text = _apply(source)
+    assert "scf.for" in text
+    assert "tile_sizes" not in text
+    op = next(line for line in text.splitlines() if " = linalg." in line)
+    assert re.search(rf"outs\(%\w+ : tensor<(1x)*{tile}x(f32|bf16)>\)", op)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _elementwise("32x32"),  # 64 vectors
+        _elementwise("?x32"),
+        _elementwise("128x32", out="swapped"),
+        _elementwise("128x33"),  # the rows' last vector would be masked
+    ],
+    ids=["64_vectors", "runtime", "transposed", "masked"],
+)
+def test_leaves_other_elementwise_ops(source: str) -> None:
     assert _apply(source) == _parsed(source)
 
 

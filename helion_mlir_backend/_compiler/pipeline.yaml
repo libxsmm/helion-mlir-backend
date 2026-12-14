@@ -116,8 +116,9 @@ Pipeline:
   ## 3) CPU register-level unrolling via tiling - ensure hardware-friendly shapes.
   - schedule: "helion_transforms.py[gen=pin_transposes]"
   - schedule: "helion_transforms.py[gen=pin_amx_off_tile_sizes]{strategy=register_unroll}"
-  ## Copies and fills of long rows as loops over pieces, which unroll: unrolled whole, a
-  ## row is a chain of writes, and bufferization's time grows with the cube of its length.
+  ## Copies and fills of long rows, and long elementwise ops, as loops over pieces, which
+  ## unroll: unrolled whole, one is a chain of writes, and bufferization's time grows with
+  ## the cube of its length.
   - schedule: "helion_transforms.py[gen=tile_long_rows]"
   - include: x86_64/unroll-register.yaml
   - include: cleanup.yaml
