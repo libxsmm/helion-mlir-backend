@@ -128,6 +128,17 @@ def read_before_write() -> ir.Module:
     return schedule
 
 
+def read_from_tiles() -> ir.Module:
+    """Schedule: in functions of runtime sizes, reads of a tile that is stored back read
+    the tile, not the tensor around it (``read_from_tiles``). No cleanup: it would merge
+    the slices again."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        ht.read_from_tiles(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
+        transform.yield_()
+    return schedule
+
+
 def slice_regions() -> ir.Module:
     """Schedule: a store into a forall iteration's region takes its tile from the
     region, not from the shared argument (``slice_regions``)."""

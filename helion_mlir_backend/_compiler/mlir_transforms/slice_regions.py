@@ -56,7 +56,7 @@ def _mixed(op: ir.Operation, name: str, first: int) -> tuple[list[object], int]:
     return mixed, first
 
 
-def _slice_parts(op: ir.Operation, source_operands: int) -> tuple[list, list, list]:
+def slice_parts(op: ir.Operation, source_operands: int) -> tuple[list, list, list]:
     """Offsets, sizes and strides of an ``extract_slice``/``insert_slice``."""
     offsets, at = _mixed(op, "offsets", source_operands)
     sizes, at = _mixed(op, "sizes", at)
@@ -64,7 +64,7 @@ def _slice_parts(op: ir.Operation, source_operands: int) -> tuple[list, list, li
     return offsets, sizes, strides
 
 
-def _same(a: object, b: object) -> bool:
+def same_offset(a: object, b: object) -> bool:
     """Whether two offsets are equal: static, one SSA value, or two ``affine.apply``
     of one map on the same operands."""
     if isinstance(a, int) or isinstance(b, int):
@@ -131,7 +131,7 @@ def _rewire(forall: ir.Operation) -> bool:
         if op.name == "tensor.extract_slice" and any(
             op.operands[0] == s for s in shared
         ):
-            offsets, sizes, strides = _slice_parts(op, 1)
+            offsets, sizes, strides = slice_parts(op, 1)
             rank = ir.RankedTensorType(op.operands[0].type).rank
             if all(s == 1 for s in strides) and len(offsets) == rank:
                 regions[op] = offsets
@@ -154,16 +154,16 @@ def _rewire(forall: ir.Operation) -> bool:
         start = _chain_start(insert.operands[0])
         if start is None or start.operands[0] != region.operands[0]:
             continue
-        i_offsets, i_sizes, i_strides = _slice_parts(insert, 2)
-        x_offsets, x_sizes, x_strides = _slice_parts(start, 1)
+        i_offsets, i_sizes, i_strides = slice_parts(insert, 2)
+        x_offsets, x_sizes, x_strides = slice_parts(start, 1)
         if any(s != 1 for s in (*i_strides, *x_strides)):
             continue
         if len(x_offsets) != len(i_offsets) or not all(
-            starmap(_same, zip(x_sizes, i_sizes, strict=True))
+            starmap(same_offset, zip(x_sizes, i_sizes, strict=True))
         ):
             continue
         matches = all(
-            (o == 0 and _same(x, i)) or (i == 0 and _same(x, o))
+            (o == 0 and same_offset(x, i)) or (i == 0 and same_offset(x, o))
             for x, o, i in zip(x_offsets, regions[region], i_offsets, strict=True)
         )
         if not matches:

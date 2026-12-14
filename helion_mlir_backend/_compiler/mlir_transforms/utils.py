@@ -78,6 +78,18 @@ def destination_operand(op: ir.Operation) -> int | None:
     return None
 
 
+def has_runtime_size(function: ir.Operation) -> bool:
+    """Whether an argument of ``function`` has a runtime size. Some transforms leave
+    other functions alone, though they are right for those, too: kernels of static
+    sizes keep the code they were tuned with. The one place to lift that limit."""
+    function_type = ir.TypeAttr(function.attributes["function_type"]).value
+    return any(
+        isinstance(argument, ir.ShapedType)
+        and not ir.ShapedType(argument).has_static_shape
+        for argument in ir.FunctionType(function_type).inputs
+    )
+
+
 def has_static_shape(op: ir.OpView) -> bool:
     return all(
         ir.ShapedType(value.type).has_static_shape

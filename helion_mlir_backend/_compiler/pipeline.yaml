@@ -164,6 +164,10 @@ Pipeline:
   # updated in place, then exp(old - new)) read before it: else bufferization writes
   # the update out of place, into a buffer per iteration.
   - schedule: "helion_transforms.py[gen=read_before_write]"
+  # The parts of a tile updated one by one (an AMX accumulator's blocks of rows) read
+  # from the tile (merging slices made them reads of the tensor around it): else
+  # bufferization updates a copy of the tile, per K chunk.
+  - schedule: "helion_transforms.py[gen=read_from_tiles]"
   - include: bufferization.yaml
   # Per-tile scratch (accumulators, staging) on the stack: no malloc/free per tile.
   - schedule: "helion_transforms.py[gen=promote_buffers_to_stack]{max_alloc_size_in_bytes=1048576}"
