@@ -31,6 +31,7 @@
 #include <c10/core/DispatchKeySet.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
+#include <c10/util/SmallVector.h>
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/Dtype.h>
 #include <torch/csrc/Exceptions.h>
@@ -43,7 +44,8 @@
 namespace {
 
 using EntryFunc = void (*)(void**);
-using Ints = std::vector<int64_t>;
+// Sizes and strides: several per argument and call, so kept in place.
+using Ints = c10::SmallVector<int64_t, 6>;
 
 // native.set_native_call(): off, every call takes the general path (checked
 // per call: one load).
