@@ -7,6 +7,7 @@ memref-ABI entry (runtime scalars by value), then finishes the host code and ret
 
 from __future__ import annotations
 
+import ast
 import bisect
 import difflib
 from enum import IntEnum
@@ -128,8 +129,19 @@ def _build_and_compile(
             hf, config, env, mlir_target, grid_programs=parallel
         )
         module = builder.build()
+        signature = builder.context.signature
+        # A scalar argument may be read from a view (``view.size(1)``).
+        scalar_names = {
+            node.id
+            for scalar in signature.scalars.values()
+            for node in ast.walk(ast.parse(scalar.host_expr, mode="eval"))
+            if isinstance(node, ast.Name)
+        }
         host_function = build_host_function(
-            hf, builder.context.geometry.block_size, config
+            hf,
+            builder.context.geometry.block_size,
+            config,
+            device_only=signature.aliases.keys() - scalar_names,
         )
         sizes = {
             name: builder.context.sizes.ref(name)

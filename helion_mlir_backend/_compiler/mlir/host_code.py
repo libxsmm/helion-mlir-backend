@@ -26,6 +26,7 @@ from .. import output_pool
 from .support import UnsupportedOperationError
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Generator
     from collections.abc import Iterable
     from collections.abc import Iterator
@@ -35,15 +36,26 @@ if TYPE_CHECKING:
 
 
 def build_host_function(
-    hf: HostFunction, block_size: Callable[[int], int], config: Config | None = None
+    hf: HostFunction,
+    block_size: Callable[[int], int],
+    config: Config | None = None,
+    *,
+    device_only: Collection[str] = (),
 ) -> Callable[..., Generator[dict[str, object], None, object]]:
     """Compile *hf*'s host code; ``hf.body`` is not modified.
 
     ``config`` gives the values of ``hl.register_tunable`` calls.
+    ``device_only``: host names that no launch takes an argument from (views the
+    device code reads as reshapes of a parameter, ``KernelSignature.aliases``). Their
+    assignments are left out where no other host code reads them.
     """
     body: list[ast.stmt] = []
     yielded = False
-    for stmt in _fold_fixed_ifs(hf.body):
+    statements = _fold_fixed_ifs(hf.body)
+    unused = _unused_views(statements, device_only)
+    for stmt in statements:
+        if any(stmt is view for view in unused):
+            continue
         if _is_device_statement(stmt):
             if not yielded:
                 body.append(ast.copy_location(_yield_locals(), stmt))
@@ -254,6 +266,54 @@ def _api_function(node: ast.Call) -> object | None:
     if isinstance(func_type, CallableType) and is_api_func(func_type.value):
         return func_type.value
     return None
+
+
+def _unused_views(
+    statements: list[ast.stmt], device_only: Collection[str]
+) -> list[ast.stmt]:
+    """The statements ``name = parameter.view(...)`` of a ``device_only`` name that is
+    assigned once and read by no host statement, with sizes that are plain reads. A
+    call whose sizes don't fit the view is bound, and so traced, anew: the trace raises
+    the view's error."""
+    if not device_only:
+        return []
+    host = [stmt for stmt in statements if not _is_device_statement(stmt)]
+    nodes = [node for stmt in host for node in ast.walk(stmt)]
+    names = [node for node in nodes if isinstance(node, ast.Name)]
+    found: list[ast.stmt] = []
+    for stmt in host:
+        if not (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(target := stmt.targets[0], ast.Name)
+            and target.id in device_only
+            and isinstance(call := stmt.value, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr in ("view", "reshape")
+            and isinstance(call.func.value, ast.Name)
+            and not call.keywords
+            and all(_plain_size(arg) for arg in call.args)
+        ):
+            continue
+        if sum(node.id == target.id for node in names) == 1:
+            found.append(stmt)
+    return found
+
+
+def _plain_size(node: ast.expr) -> bool:
+    """A size read from names, ``x.size(i)`` and constants, with arithmetic."""
+    if isinstance(node, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(node, ast.BinOp):
+        return _plain_size(node.left) and _plain_size(node.right)
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "size"
+        and isinstance(node.func.value, ast.Name)
+        and not node.keywords
+        and all(isinstance(arg, ast.Constant) for arg in node.args)
+    )
 
 
 class _MetadataOnly:

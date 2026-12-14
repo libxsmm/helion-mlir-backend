@@ -199,6 +199,88 @@ def test_reshape_of_a_parameter_written_in_the_phase_before(static: bool) -> Non
         out = kernel(x, scratch)
         torch.testing.assert_close(out, (x * 2.0).view(rows, 32, 2).sum(-1))
         torch.testing.assert_close(scratch, x * 2.0)
+    # The view is device code's only: it keeps the native calls.
+    run = kernel.bind((x, scratch))._run
+    assert type(run).__name__ == "KernelRun"
+    assert run.native_calls > 0
+
+
+def _view_also_returned(
+    x: torch.Tensor, scratch: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = x.size(0)
+    flat = scratch.view(scratch.size(0), scratch.size(1) * scratch.size(2))
+    out = torch.empty((rows, flat.size(1)), dtype=x.dtype, device=x.device)
+    for tm, tp in hl.tile([rows, scratch.size(1)]):
+        scratch[tm, tp, :] = x[tm, tp, :] * 2.0
+    hl.barrier()
+    for tm, tn in hl.tile([rows, flat.size(1)]):
+        out[tm, tn] = flat[tm, tn] + 1.0
+    return out, flat
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+def test_view_that_host_code_reads_is_kept(static: bool) -> None:
+    """A host view also used by host code (here returned) is still made."""
+    kernel = helion.kernel(
+        _view_also_returned,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[4, 1, 4, 8]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    for call in range(3):
+        torch.manual_seed(call)
+        x, scratch = torch.randn(8, 4, 8), torch.zeros(8, 4, 8)
+        out, flat = kernel(x, scratch)
+        torch.testing.assert_close(out, (x * 2.0).view(8, 32) + 1.0)
+        assert flat.data_ptr() == scratch.data_ptr()
+        torch.testing.assert_close(flat, (x * 2.0).view(8, 32))
+
+
+def _rows_by_argument(x: torch.Tensor, buf: torch.Tensor, rows: int) -> torch.Tensor:
+    hl.specialize(x.size(1))
+    hl.specialize(buf.size(1))
+    view = buf.view(rows, 2, 8)
+    out = torch.empty_like(x)
+    for t in hl.grid(x.size(0)):
+        out[t, :] = view[t, :, :].reshape(16) + x[t, :]
+    return out
+
+
+def _rows_of_another(x: torch.Tensor, buf: torch.Tensor) -> torch.Tensor:
+    hl.specialize(x.size(1))
+    hl.specialize(buf.size(1))
+    view = buf.view(x.size(0), 2, 8)
+    out = torch.empty_like(x)
+    for t in hl.grid(x.size(0)):
+        out[t, :] = view[t, :, :].reshape(16) + x[t, :]
+    return out
+
+
+@pytest.mark.parametrize("static", [True, False], ids=["static", "dynamic"])
+@pytest.mark.parametrize(
+    ("fn", "args", "wrong"),
+    [(_rows_by_argument, (4,), (4, 3)), (_rows_of_another, (), (6,))],
+)
+def test_view_of_sizes_that_do_not_fit(
+    fn: object, args: tuple, wrong: tuple, static: bool
+) -> None:
+    """The view isn't made per call; its error still comes, from the trace for the
+    sizes that don't fit."""
+    kernel = helion.kernel(
+        fn,
+        backend="mlir",
+        static_shapes=static,
+        config=helion.Config(block_sizes=[]),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    x, buf = torch.randn(4, 16), torch.randn(4, 16)
+    for _ in range(2):
+        torch.testing.assert_close(kernel(x, buf, *args), x + buf, rtol=0, atol=0)
+    rows, *others = wrong
+    with pytest.raises(helion.exc.TorchOpTracingError, match="is invalid for input"):
+        kernel(x, torch.randn(rows, 16), *others)
 
 
 def test_views_with_an_offset_alias_their_parameter() -> None:
