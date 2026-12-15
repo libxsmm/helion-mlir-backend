@@ -780,12 +780,12 @@ def test_default_threshold_leaves_small_buffers_to_torch(
 ) -> None:
     monkeypatch.undo()
     native.refresh_allocator()
-    assert output_pool.MIN_BYTES == 4 * 1024 * 1024
+    assert output_pool.MIN_BYTES == 256 * 1024
     before = _stats()
     cpu = torch.device("cpu")
-    output_pool.empty((1024, 1024 - 1), dtype=torch.float32, device=cpu)
+    output_pool.empty((256, 256 - 1), dtype=torch.float32, device=cpu)
     assert _stats()["misses"] == before["misses"]
-    output_pool.empty((1024, 1024), dtype=torch.float32, device=cpu)
+    output_pool.empty((256, 256), dtype=torch.float32, device=cpu)
     assert _stats()["misses"] == before["misses"] + 1
 
 

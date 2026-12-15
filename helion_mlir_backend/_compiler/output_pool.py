@@ -63,11 +63,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 OUTPUT_POOL_ENV = "HELION_MLIR_OUTPUT_POOL"
-# Below this torch allocates: a pool hit is a visible share of a small GEMM, and a
-# single buffer this small stays on glibc's heap unfaulted anyway. Two smaller buffers
-# per call still refault under glibc: kernels overwrite their input instead where they
-# can.
-MIN_BYTES = 4 * 1024 * 1024
+# Below this torch allocates, from the allocator's small-object caches. From here
+# up TCMalloc serves whole pages from its page heap and may hand freed ones back to the
+# system, so a buffer that every call allocates anew faults on every call; glibc's
+# default mmap threshold (128 KiB, raised as it goes) does the same.
+MIN_BYTES = 256 * 1024
 _PAGE = 4096
 _HUGE_PAGE = 2 * 1024 * 1024
 DEFAULT_MAX_BYTES = 2 << 30
