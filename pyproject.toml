@@ -107,7 +107,7 @@ packages = ["helion_mlir_backend"]
 
 [tool.uv.sources]
 torch = { index = "pytorch" }
-lighthouse = { git = "https://github.com/llvm/lighthouse", rev = "f75ba24" }
+lighthouse = { git = "https://github.com/llvm/lighthouse", rev = "6c90dbc" }
 
 [[tool.uv.index]]
 name = "pytorch"
