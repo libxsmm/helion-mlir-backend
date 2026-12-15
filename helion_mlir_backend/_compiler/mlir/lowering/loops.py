@@ -128,7 +128,7 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
         }
         _emit_forall(ctx, graph, parallel, inner, names, regions)
         return
-    _report_sequential(ctx, accesses, trips, unowned[0][0])
+    _report_sequential(ctx, accesses, trips, [name for name, _ in unowned])
     _emit_sequential(ctx, graph, loops, names)
 
 
@@ -206,35 +206,38 @@ def _report_sequential(
     ctx: BuildContext,
     accesses: list[torch.fx.Node],
     trips: list[int | ir.Value],
-    name: str,
+    names: list[str],
 ) -> None:
     """Say that a grid loop runs on one thread because its iterations don't own what
-    they store in host tensor ``name``: a warning, unless the loop has one iteration or
-    stores at positions read from a tensor, whose order the kernel asks for."""
+    they store in host tensors ``names``: a warning for each, unless the loop has one
+    iteration or it stores at positions read from a tensor, whose order the kernel asks
+    for. Each tensor is judged by its own accesses only."""
     if all(trip == 1 for trip in trips):
         return
     kernel = ctx.host_function.name
-    if _any_store_where_tensors_say(ctx, accesses):
-        log.info(
-            "%s: the grid loop runs on one thread: it stores in '%s' at positions read "
-            "from a tensor",
+    for name in dict.fromkeys(names):
+        own = [node for node in accesses if accessed_tensor(node) == name]
+        if _any_store_where_tensors_say(ctx, own):
+            log.info(
+                "%s: the grid loop runs on one thread: it stores in '%s' at positions "
+                "read from a tensor",
+                kernel,
+                name,
+            )
+            continue
+        if (kernel, name) in _reported_sequential:
+            continue
+        _reported_sequential.add((kernel, name))
+        log.warning(
+            "%s: the grid loop runs on one thread, not in parallel: '%s' isn't indexed "
+            "so that each iteration has its own part of it. Index a dim of it with "
+            "every grid index itself (a tile, its .begin or .id, or the hl.grid "
+            "index), in the same form in all its loads and stores; for one element per "
+            "tile that is tile.id, not tile.begin // size. If only some loops can, they "
+            "run in parallel where they are the first ones",
             kernel,
             name,
         )
-        return
-    if (kernel, name) in _reported_sequential:
-        return
-    _reported_sequential.add((kernel, name))
-    log.warning(
-        "%s: the grid loop runs on one thread, not in parallel: '%s' isn't indexed so "
-        "that each iteration has its own part of it. Index a dim of it with every grid "
-        "index itself (a tile, its .begin or .id, or the hl.grid index), in the same "
-        "form in all its loads and stores; for one element per tile that is tile.id, "
-        "not tile.begin // size. If only some loops can, they run in parallel where "
-        "they are the first ones",
-        kernel,
-        name,
-    )
 
 
 def _owned(

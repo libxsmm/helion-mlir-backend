@@ -55,6 +55,40 @@ def put(idx: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@kernel(16)
+def read_back(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Read back by an inner grid's index: 'out' isn't owned."""
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+        for r in hl.grid(t.begin, t.end):
+            out[r] = out[r] + 1
+    return out
+
+
+@kernel(16)
+def read_back_and_put(
+    x: torch.Tensor, out: torch.Tensor, place: torch.Tensor, seen: torch.Tensor
+) -> torch.Tensor:
+    """As ``read_back``, and 'seen' stored at positions read from a tensor."""
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+        for r in hl.grid(t.begin, t.end):
+            seen[place[r]] = out[r]
+    return out
+
+
+@kernel(16)
+def read_back_by_tiles_and_put(
+    x: torch.Tensor, out: torch.Tensor, place: torch.Tensor, seen: torch.Tensor
+) -> torch.Tensor:
+    """Read back by tiles of one element inside the grid's tile: owned."""
+    for t in hl.tile(x.size(0)):
+        out[t] = x[t] * 2
+        for r in hl.tile(t.begin, t.end, block_size=1):
+            seen[place[r]] = out[r]
+    return out
+
+
 # --- the result is that of the loops in order -----------------------------------------
 
 
@@ -239,3 +273,26 @@ def test_in_order_on_request_only_informs(
     assert "scf.forall" not in str(generate_mlir(fn, args))
     assert not warnings_of(caplog)
     assert any("positions read from a tensor" in r.getMessage() for r in caplog.records)
+
+
+def test_a_tensor_at_positions_doesnt_hide_another(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each tensor is judged by its own accesses: 'out' isn't owned, whatever 'seen'
+    does."""
+    x = torch.randn(64)
+    assert "scf.forall" not in str(generate_mlir(read_back, [x, torch.zeros(64)]))
+    args = [x, torch.zeros(64), torch.randperm(64), torch.zeros(64)]
+    assert "scf.forall" not in str(generate_mlir(read_back_and_put, args))
+    first, second = warnings_of(caplog)
+    assert first.startswith("read_back: the grid loop runs on one thread")
+    assert second.startswith("read_back_and_put: the grid loop runs on one thread")
+    assert "'out'" in second
+
+
+def test_owned_tensor_beside_one_at_positions_doesnt_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    args = [torch.randn(64), torch.zeros(64), torch.randperm(64), torch.zeros(64)]
+    assert "scf.forall" in str(generate_mlir(read_back_by_tiles_and_put, args))
+    assert not warnings_of(caplog)
