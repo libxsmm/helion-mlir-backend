@@ -2,17 +2,18 @@
 
 The top-level grid's iterations are independent programs (Helion's rule: no order
 between them; only ``hl.barrier`` orders the grid). A tensor they all store into at
-positions read from a tensor isn't owned by any iteration: each takes the whole of it
+positions read from a tensor, or in ranges of a dim that inner tile loops split
+disjointly per iteration, isn't owned by any iteration: each takes the whole of it
 along the dims it doesn't own (an ``scf.forall`` ``shared_outs`` region) and writes its
 elements in place, as Triton's programs do. That is only right while bufferization
 keeps the region in place: an iteration that works on a copy of it and writes the copy
 back restores the other iterations' elements with their old values, losing their
 stores.
 
-The lowering marks the entry arguments of such tensors with the dims they are stored
-at positions read from a tensor (``helion.programs_shared``; arguments survive
-bufferization and inlining, loop attributes don't). There an iteration stores one
-element or a tile, never the whole extent; its region spans the whole extent. This op
+The lowering marks the entry arguments of such tensors with those dims
+(``helion.programs_shared``; arguments survive bufferization and inlining, loop
+attributes don't). There an iteration stores one element, a tile or its own range,
+never the whole extent; its region spans the whole extent. This op
 runs on the bufferized IR in the pipeline's order (after the cleanup that drops
 bufferization's self-copies and after ``sink_copies_into_branches``), and refuses, for
 every ``memref.copy`` at any depth of an ``scf.forall``:
@@ -21,7 +22,7 @@ every ``memref.copy`` at any depth of an ``scf.forall``:
 - a source and a destination both views of marked arguments: it reads and rewrites the
   others' elements;
 - a destination view of a marked argument that spans the whole extent of one of its
-  tensor-position dims, or an extent not known there: the write-back of a region.
+  marked dims, or an extent not known there: the write-back of a region.
 
 The kernel's own stores at positions read from a tensor span one position or a tile
 there (a size bounded by a constant, ``affine.min``), so a state row loaded, carried

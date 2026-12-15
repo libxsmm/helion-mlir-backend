@@ -22,6 +22,7 @@ from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 import torch
 
+from ..analysis.disjoint_ranges import split_dim
 from ..analysis.geometry import LoopBounds
 from ..analysis.geometry import loop_block_ids
 from ..analysis.tensor_effects import accessed_tensor
@@ -102,15 +103,20 @@ def _lower_root(ctx: BuildContext, graph_id: int, grid_ids: list[int]) -> None:
     names = list(ctx.effects.writes(graph_id))
     accesses = ctx.effects.accesses(graph_id)
     owned = {name: _owned(ctx, name, accesses, grid_ids) for name in names}
+    split = {
+        name: _split_dims(ctx, name, accesses, grid_ids, bounds, owned[name])
+        for name in names
+    }
     unowned = [
         (name, block_id)
         for name in names
-        if not _independent_programs(ctx, name, accesses)
+        if not _independent_programs(ctx, name, accesses) and split[name] is None
         for block_id in grid_ids
         if block_id not in {dim.block_id for dim in owned[name].values()}
     ]
     ctx.programs_dims = {
-        name: _tensor_position_dims(ctx, name, accesses) for name in names
+        name: _tensor_position_dims(ctx, name, accesses) | (split[name] or set())
+        for name in names
     }
     graph = ctx.host_function.device_ir.graphs[graph_id].graph
     loops = list(zip(grid_ids, bounds, trips, strict=True))
@@ -146,14 +152,54 @@ def _independent_programs(
     Each iteration then works on the whole of it along the dims it doesn't own, in
     place (``check_programs_in_place`` refuses a grid that bufferization would copy
     it in). ``HELION_MLIR_GRID_PROGRAMS=0`` runs such grids in order (for A/B checks)."""
+    mine = _shareable(ctx, name, accesses)
+    return mine is not None and _any_store_where_tensors_say(ctx, mine)
+
+
+def _shareable(
+    ctx: BuildContext, name: str, accesses: list[torch.fx.Node]
+) -> list[torch.fx.Node] | None:
+    """The accesses of host tensor ``name`` if the grid's iterations may share it as
+    Helion's programs do: the target runs such grids in parallel, they aren't turned
+    off (``HELION_MLIR_GRID_PROGRAMS=0``) and no access rewrites others' elements;
+    else ``None``."""
     if not ctx.grid_programs:
-        return False
+        return None
     if os.environ.get(_GRID_PROGRAMS_ENV, "").strip().lower() in {"0", "false", "off"}:
-        return False
+        return None
     mine = [node for node in accesses if accessed_tensor(node) == name]
-    return _any_store_where_tensors_say(ctx, mine) and not any(
-        _rewrites_others(node) for node in mine
-    )
+    if any(_rewrites_others(node) for node in mine):
+        return None
+    return mine
+
+
+def _split_dims(
+    ctx: BuildContext,
+    name: str,
+    accesses: list[torch.fx.Node],
+    grid_ids: list[int],
+    bounds: list[LoopBounds],
+    owned: dict[int, OwnedDim],
+) -> set[int] | None:
+    """The dims of host tensor ``name`` that the grid loops it doesn't own split into
+    disjoint ranges per iteration through inner tile loops (``disjoint_ranges``), one
+    per loop; ``None`` unless every such loop has one. The iterations then share the
+    tensor as Helion's programs do (in place, checked as for
+    ``_independent_programs``); ``HELION_MLIR_GRID_PROGRAMS=0`` runs them in order."""
+    mine = _shareable(ctx, name, accesses)
+    if mine is None:
+        return None
+    rank = ir.RankedTensorType(ctx.tensors.value(name).type).rank
+    owners = {dim.block_id for dim in owned.values()}
+    dims: set[int] = set()
+    for block_id, bound in zip(grid_ids, bounds, strict=True):
+        if block_id in owners:
+            continue
+        dim = split_dim(ctx, mine, rank, block_id, bound)
+        if dim is None:
+            return None
+        dims.add(dim)
+    return dims or None
 
 
 def _tensor_position_dims(

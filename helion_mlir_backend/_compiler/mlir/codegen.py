@@ -382,8 +382,9 @@ def _arg_attr(
     if dtype in UNSIGNED:
         attrs["helion.dtype"] = ir.StringAttr.get(str(dtype).removeprefix("torch."))
     if shared is not None:
-        # Shared by a parallel grid's iterations, stored at positions read from a
-        # tensor along these dims: check_programs_in_place checks it.
+        # Shared by a parallel grid's iterations along these dims (positions read
+        # from a tensor, or ranges split per iteration): check_programs_in_place
+        # checks it.
         i64 = ir.IntegerType.get_signless(64)
         attrs[PROGRAMS_SHARED] = ir.ArrayAttr.get(
             [ir.IntegerAttr.get(i64, dim) for dim in sorted(shared)]

@@ -132,7 +132,7 @@ def expr_facts(
     expr: sympy.Expr, symbol: Callable[[sympy.Symbol], IndexFacts]
 ) -> IndexFacts:
     """Facts of a size expression, from ``symbol``'s facts of its symbols through
-    ``+``, ``*``, ``//`` by a constant, ``min`` and ``max``."""
+    ``+``, ``*``, ``//`` and ``%`` by a constant, ``min`` and ``max``."""
     if expr.is_Integer:
         return _constant(int(expr))
     if expr.is_Symbol:
@@ -148,6 +148,15 @@ def expr_facts(
         return reduce(_min, args)
     if isinstance(expr, sympy_functions.FloorDiv) and expr.args[1].is_Integer:
         return _floordiv(args[0], int(expr.args[1]))
+    if (
+        isinstance(expr, (sympy.Mod, sympy_functions.Mod, sympy_functions.PythonMod))
+        and expr.args[1].is_Integer
+        and int(expr.args[1]) > 0
+    ):
+        # Python's remainder, in [0, m - 1]. Sizes lowers Mod with remsi, which
+        # agrees only for a dividend that isn't negative: today every path here
+        # resolves through a size, a host scalar or the refusal.
+        return IndexFacts(low=0, high=int(expr.args[1]) - 1)
     return IndexFacts()
 
 

@@ -544,3 +544,212 @@ def test_the_check_in_the_pipeline_catches_versioned_copies(
     assert torch.equal(out, want)
     (path,) = _path(caplog)
     assert path.startswith("the grid runs in order: ")
+
+
+# --- rows split into disjoint ranges by an inner loop ------------------------------------
+
+
+def row_halves(x: torch.Tensor) -> torch.Tensor:
+    """Iteration ``p`` takes rows ``[p * half, half + p * (m - half))``: disjoint, but
+    the rows are no grid index."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_halves_clamped(x: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(max(th.begin * half, 0), half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_halves_by_panels(x: torch.Tensor) -> torch.Tensor:
+    """Two grid loops: the halves split the rows, the column tiles own the columns."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th, tn in hl.tile([2, x.size(1)], block_size=[1, None]):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            out[tm, tn] = x[tm, tn] * 2.0
+    return out
+
+
+def row_quarters(x: torch.Tensor) -> torch.Tensor:
+    """Four iterations, ``m // 4`` rows each, the rest to the last one."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for tq in hl.tile(4, block_size=1):
+        q = m // 4
+        for tm in hl.tile(tq.begin * q, q + tq.begin * q + tq.begin // 3 * (m - 4 * q)):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_halves_overlapping(x: torch.Tensor) -> torch.Tensor:
+    """The first half runs 32 rows into the second one: a race."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + 32 + th.begin * (m - half - 32)):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_halves_to_the_end(x: torch.Tensor) -> torch.Tensor:
+    """Both iterations run to the last row."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, m):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_halves_shared_columns(x: torch.Tensor) -> torch.Tensor:
+    """The column loop doesn't own the columns: its iterations store the same rows."""
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    for th, tc in hl.tile([2, 2], block_size=[1, 1]):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2.0 + tc.begin
+    return out
+
+
+def row_chunks(x: torch.Tensor) -> torch.Tensor:
+    """Chunks of 32 rows, one per iteration of a grid of ``m // 32`` (a runtime
+    trip count: the proof compares a symbolic iteration with the next one)."""
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    for tg in hl.tile(m // 32, block_size=1):
+        for tm in hl.tile(tg.begin * 32, tg.begin * 32 + 32):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def row_chunks_overlapping(x: torch.Tensor) -> torch.Tensor:
+    """Each chunk runs one row into the next one: a race."""
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    for tg in hl.tile(m // 32, block_size=1):
+        for tm in hl.tile(tg.begin * 32, tg.begin * 32 + 33):
+            out[tm, :] = x[tm, :] * 2.0
+    return out
+
+
+def _parallel_dims(text: str) -> list[int]:
+    """The number of induction variables of each ``scf.forall``."""
+    return [
+        line.split("scf.forall (", 1)[1].split(")", 1)[0].count("%")
+        for line in text.splitlines()
+        if "scf.forall (" in line
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fn", "dims"),
+    [
+        (row_halves, [1]),
+        (row_halves_clamped, [1]),
+        (row_halves_by_panels, [2]),
+        (row_quarters, [1]),
+    ],
+    ids=["halves", "clamped", "by-panels", "quarters"],
+)
+@pytest.mark.parametrize("block", [16, 32, 64])
+def test_rows_split_by_inner_bounds_run_in_parallel(
+    caplog: pytest.LogCaptureFixture, fn: object, dims: list[int], block: int
+) -> None:
+    """Ragged row counts, empty halves (m below 64) and tiles cut at a half's end
+    (blocks of 64 rows over halves of 32 * k) included."""
+    caplog.set_level(logging.DEBUG, _DRIVER)
+    blocks = [block, 16] if fn is row_halves_by_panels else [block]
+    kernel = compiled(fn, *blocks, static=False)
+    assert _parallel_dims(str(generate_mlir(kernel, [torch.randn(100, 48)]))) == dims
+    for m in (1, 31, 33, 100, 1025, 2048):
+        x = torch.randn(m, 48)
+        assert torch.equal(kernel(x), x * 2.0)
+    assert set(_path(caplog)) == {"the grid runs in parallel"}
+
+
+@pytest.mark.parametrize("block", [16, 32, 64])
+def test_row_chunks_of_a_runtime_count_run_in_parallel(
+    caplog: pytest.LogCaptureFixture, block: int
+) -> None:
+    """No chunk (m below 32), rows past the last chunk and tiles cut at a
+    chunk's end (blocks of 64) included."""
+    caplog.set_level(logging.DEBUG, _DRIVER)
+    kernel = compiled(row_chunks, block, static=False)
+    assert _parallel_dims(str(generate_mlir(kernel, [torch.randn(100, 48)]))) == [1]
+    for m in (2, 31, 33, 100, 1025, 2048):
+        x = torch.randn(m, 48)
+        expected = torch.zeros_like(x)
+        expected[: m // 32 * 32] = x[: m // 32 * 32] * 2.0
+        assert torch.equal(kernel(x), expected)
+    assert set(_path(caplog)) == {"the grid runs in parallel"}
+
+
+@pytest.mark.parametrize(
+    "m",
+    [
+        pytest.param(
+            1,
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="false refusal 'loop may start before the tensor start': a "
+                "size-1 grid becomes an empty static loop, whose facts have high < low",
+            ),
+        )
+    ],
+)
+def test_row_chunks_of_one_row(m: int) -> None:
+    """Pinned: m = 1 (Helion specializes it) is refused (safe); flips when the
+    facts of an empty static loop are fixed."""
+    x = torch.randn(m, 48)
+    assert torch.equal(compiled(row_chunks, 16, static=False)(x), torch.zeros_like(x))
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        row_halves_overlapping,
+        row_halves_to_the_end,
+        row_halves_shared_columns,
+        row_chunks_overlapping,
+    ],
+    ids=["overlapping", "to-the-end", "shared-columns", "chunks-overlapping"],
+)
+def test_rows_not_shown_disjoint_stay_in_order(fn: object) -> None:
+    kernel = compiled(fn, 16, static=False)
+    assert _parallel_dims(str(generate_mlir(kernel, [torch.randn(100, 48)]))) == []
+
+
+def row_halves_then_all_rows(x: torch.Tensor) -> torch.Tensor:
+    """Two inner loops of one block size (one block id): the second one over all rows."""
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    block = hl.register_block_size(m)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(
+            th.begin * half, half + th.begin * (m - half), block_size=block
+        ):
+            out[tm, :] = x[tm, :] * 2.0
+        for tm in hl.tile(0, m, block_size=block):
+            out[tm, :] = out[tm, :] + 1.0
+    return out
+
+
+def test_loops_of_one_block_size_with_other_bounds_stay_in_order() -> None:
+    kernel = compiled(row_halves_then_all_rows, 16, static=False)
+    assert _parallel_dims(str(generate_mlir(kernel, [torch.randn(100, 48)]))) == []

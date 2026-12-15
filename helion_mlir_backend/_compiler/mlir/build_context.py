@@ -84,12 +84,15 @@ class BuildContext:
     loops_over_lanes: bool = True
     """``MLIRTarget.loops_over_lanes``."""
     programs_dims: dict[str, set[int]] = field(default_factory=dict)
-    """Per written host tensor of the grid being lowered, its tensor-position dims."""
+    """Per written host tensor of the grid being lowered, the dims its iterations
+    share it along: those stored at positions read from a tensor, and those that
+    inner tile loops split into disjoint ranges per iteration."""
     programs_shared: set[str] = field(default_factory=set)
-    """Host tensors the current grid's iterations share, owned by none of them."""
+    """Host tensors the current grid's iterations share, owned by none of them (each
+    writes its own positions or its own range of rows in place)."""
     programs_shared_all: dict[str, set[int]] = field(default_factory=dict)
-    """Host tensors any grid's iterations share, with the dims they are stored at
-    positions read from a tensor (marked on the entry's arguments)."""
+    """Host tensors any grid's iterations share, with the dims they share them along
+    (``programs_dims``; marked on the entry's arguments)."""
     tensor_bounds: frozenset[int] = frozenset()
     """Block ids of the loops with a bound read from a tensor."""
 
@@ -278,7 +281,7 @@ class BuildContext:
             [ir.AffineConstantExpr.get(size), d1 - d0], [offset, self.as_index(end)]
         )
 
-    def _size_facts(self, symbol: sympy.Symbol) -> IndexFacts:
+    def size_facts(self, symbol: sympy.Symbol) -> IndexFacts:
         """A host tensor's size isn't negative; nothing is known of other symbols."""
         from helion._compiler.variable_origin import TensorSizeOrigin
 
@@ -302,7 +305,7 @@ class BuildContext:
                     if arg is not None and arg.is_size:
                         return IndexFacts(low=0)
                     if arg is not None and arg.expr is not None:
-                        return expr_facts(self.sizes.expr(arg.expr), self._size_facts)
+                        return expr_facts(self.sizes.expr(arg.expr), self.size_facts)
             for block_id, offset in self.block_id_to_iv.items():
                 if offset != candidate:
                     continue
