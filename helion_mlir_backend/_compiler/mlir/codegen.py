@@ -129,6 +129,7 @@ class MLIRModuleBuilder:
         self.hf = host_function
         self.config = config
         self.env = env
+        replace_specialized_sizes(env)
         self.context = BuildContext(host_function, config, env)
         target = target if target is not None else resolve_target(env.device)
         self.context.loops_over_lanes = target.loops_over_lanes
@@ -285,6 +286,26 @@ class MLIRModuleBuilder:
         self.context.view_reads = view_reads_after_stores(
             self.hf, self.context.signature, self.context
         )
+
+
+def replace_specialized_sizes(env: CompileEnvironment) -> None:
+    """Record each size the kernel took as an int (``hl.specialize``) as a
+    replacement by its value in the shape environment, which the lowering
+    reads. Taking the int records it, except while Helion traces under the
+    PyTorch profiler, when it suppresses guards; it then keeps the size in
+    ``specialized_vars``, where its own code generation finds it.
+
+    The lowering reads sizes in some 40 places, most through ``SymNode.expr``,
+    which applies the replacements; recording them once here, with the value
+    the compile is keyed by, gives every place what a trace without the
+    profiler gives it."""
+    import sympy
+
+    shape_env = env.shape_env
+    for symbol in sorted(env.specialized_vars, key=lambda s: s.name):
+        if shape_env.replace(symbol).free_symbols:
+            value = sympy.Integer(env.specialize_expr(symbol))
+            shape_env._set_replacement(symbol, value, "hl.specialize")
 
 
 def row_stride(shape: list[int], fake: torch.Tensor) -> int:

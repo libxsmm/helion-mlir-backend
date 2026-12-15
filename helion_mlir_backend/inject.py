@@ -145,7 +145,7 @@ def _keep_runtime_slice_sizes(MLIRBackend: type) -> None:
             size, torch.SymInt
         ):
             return original(self, size)
-        expr = self.shape_env.replace(size._sympy_())
+        expr = self.specialize_expr(self.shape_env.replace(size._sympy_()))
         if isinstance(expr, sympy.Integer):
             return int(expr)
         if _has_unbacked(expr):
