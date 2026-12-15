@@ -417,12 +417,41 @@ def from_clamped_runtime(x: torch.Tensor, n: int) -> torch.Tensor:
     return out
 
 
+@pytest.mark.parametrize("n", [-8, 8, 0, 21])
+def test_a_clamped_runtime_bound_lowers(n: int) -> None:
+    """Helion's trace passes only ``max(n, 0)`` to the inner loop, as an expression
+    of the runtime scalar: the kernel takes ``n`` at launch and clamps it there."""
+    x = torch.randn(64, 8)
+    check_kernel(
+        _kernel(from_clamped_runtime, 16, 8),
+        lambda a, _: _expected(a, 16, lambda _b, end: (min(max(n, 0), end), end)),
+        [x, n],
+    )
+
+
+def from_clamped_remainder(x: torch.Tensor) -> torch.Tensor:
+    out = torch.zeros_like(x)
+    for tg in hl.tile(x.size(0), block_size=1):
+        for tm in hl.tile(max(tg.begin % 2 * 16, 0), x.size(1)):
+            out[tg, tm, :] = x[tg, tm, :] * 2
+    return out
+
+
 @pytest.mark.isolated
-def test_a_clamped_runtime_bound_is_a_clear_error() -> None:
-    """Pinned: Helion's trace does not pass ``n`` to the kernel when only ``max(n, 0)``
-    uses it, so a runtime bound has no clamped form here."""
+def test_a_remainder_in_an_inner_bound_is_a_clear_error() -> None:
+    """A valid kernel (reference mode matches torch) whose inner loop starts at
+    ``max(16 * (g % 2), 0)``: the start reaches the loop as an expression with a
+    remainder, which doesn't lower there, so the kernel is refused clearly."""
+    x = torch.randn(4, 32, 8)
+    expected = torch.zeros_like(x)
+    for g in range(4):
+        expected[g, 16 * (g % 2) :] = x[g, 16 * (g % 2) :] * 2
+    reference = helion.kernel(
+        from_clamped_remainder, config=_config(1, 16), ref_mode=helion.RefMode.EAGER
+    )
+    torch.testing.assert_close(reference(x), expected)
     with pytest.raises(UnsupportedOperationError, match="tile expression"):
-        _kernel(from_clamped_runtime, 16, 8)(torch.randn(64, 8), 8)
+        _dynamic_kernel(from_clamped_remainder, 1, 16)(x)
 
 
 @pytest.mark.isolated
@@ -561,7 +590,19 @@ def row_halves(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@pytest.mark.parametrize("fn", [row_halves])
+def row_halves_clamped(x: torch.Tensor) -> torch.Tensor:
+    """The same, its start clamped at 0: the start reaches the inner loop as an
+    expression of the outer position and the runtime size."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(max(th.begin * half, 0), half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2
+    return out
+
+
+@pytest.mark.parametrize("fn", [row_halves, row_halves_clamped])
 @pytest.mark.parametrize("block", [16, 32])
 def test_inner_bounds_from_runtime_sizes(fn: object, block: int) -> None:
     """Ragged row counts, a half of 0 rows included (m below 64)."""

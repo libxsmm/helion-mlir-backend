@@ -14,6 +14,7 @@ import sympy
 import torch
 from torch.utils._sympy.functions import FloorDiv
 
+from ..support import DynamicShapeError
 from ..support import NodeLoweringError
 from ..support import UnsupportedOperationError
 from ..support import ValueNotFoundError
@@ -65,8 +66,8 @@ def lower_get_symnode(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
                 f"the tile expression {value.node.expr} in an inner loop",
                 reason=(
                     "arithmetic on tile positions reaches an inner loop as an "
-                    "expression; +, -, *, //, min and max of tile positions and "
-                    "constants lower"
+                    "expression; +, -, *, //, min and max of tile positions, sizes "
+                    "and constants lower"
                 ),
                 alternatives=["compute it in the loop that uses it"],
             )
@@ -75,14 +76,21 @@ def lower_get_symnode(ctx: BuildContext, node: torch.fx.Node) -> ir.Value:
 
 
 def _symbolic_value(ctx: BuildContext, expr: object) -> ir.Value | None:
-    """``expr``'s ``index`` value: arithmetic on tile positions captured by an inner
-    loop (``h = th.begin // group`` above it), which reaches the inner graph as its
-    symbolic expression. ``None`` for any other expression."""
+    """``expr``'s ``index`` value: arithmetic on tile positions and sizes captured by
+    an inner loop (``h = th.begin // group`` above it), which reaches the inner graph
+    as its symbolic expression. ``None`` for any other expression."""
     if isinstance(expr, sympy.Integer):
         return ctx.index_const(int(expr))
     if isinstance(expr, sympy.Symbol):
         info = ctx.symbol_info(expr)
-        return scalar_tile_value(ctx, *info) if info is not None else None
+        if info is not None:
+            return scalar_tile_value(ctx, *info)
+        # A size (a tensor's dim, a runtime scalar's): its function-wide value.
+        try:
+            size = ctx.sizes.value(expr)
+        except DynamicShapeError:
+            return None
+        return ctx.as_index(size)
     if isinstance(expr, FloorDiv):
         combine, operands = arith_d.FloorDivSIOp, expr.args
     elif isinstance(expr, sympy.Add):
