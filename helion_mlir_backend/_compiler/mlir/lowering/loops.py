@@ -49,6 +49,8 @@ from .tile_index_ops import scalar_tile_value
 from helion_mlir_backend.language import _inline_mlir
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ..build_context import BuildContext
 
 aten = torch.ops.aten
@@ -620,11 +622,14 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
     positions = carried_positions(node, args, body)
     names = list(ctx.effects.writes(graph_id))
     running = _running_nodes(ctx, positions, body)
+    contraction = _has_contraction(ctx, body)
     cheap_copy = (
-        ctx.loops_over_lanes
-        and not _has_contraction(ctx, body)
-        and _partial_loops(ctx, node) == 1
+        ctx.loops_over_lanes and not contraction and _partial_loops(ctx, node) == 1
     )
+    runtime = [
+        not (isinstance(bound.begin, int) and isinstance(bound.end, int))
+        for bound in bounds
+    ]
 
     def emit_loop(
         level: int,
@@ -668,10 +673,26 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
             ),
         ):
             _refuse_sizes_by_number(ctx, block_ids[level], body)
-            for name, arg in zip(names, block_args[count:], strict=True):
-                ctx.tensors.rebind(name, arg)
-            yields = emit_level(level + 1, block_args[:count])
-            scf_d.YieldOp([*yields, *(ctx.tensors.value(name) for name in names)])
+
+            def lower_body() -> list[ir.Value]:
+                for name, arg in zip(names, block_args[count:], strict=True):
+                    ctx.tensors.rebind(name, arg)
+                yields = emit_level(level + 1, block_args[:count])
+                return [*yields, *(ctx.tensors.value(name) for name in names)]
+
+            versioned = (
+                runtime[level]
+                and not down
+                and bound.step > 1
+                and block_ids[level] not in ctx.tensor_bounds
+                and not ctx.whole_tiles
+                and contraction
+            )
+            scf_d.YieldOp(
+                _whole_version(ctx, block_ids[level], block_args, lower_body)
+                if versioned
+                else lower_body()
+            )
         results = list(for_op.results)
         for name, result in zip(names, results[count:], strict=True):
             ctx.tensors.rebind(name, result)
@@ -698,6 +719,115 @@ def lower_nested_for_loop(ctx: BuildContext, node: torch.fx.Node) -> emit.Result
         return emit_loop(level, begin, end, carried)
 
     return emit.Results(emit_level(0, [inputs[position] for position in positions]))
+
+
+def _whole_version(
+    ctx: BuildContext,
+    block_id: int,
+    carried: list[ir.Value],
+    lower_body: Callable[[], list[ir.Value]],
+) -> list[ir.Value]:
+    """The body of a loop with runtime bounds whose last tile may be partial, in two
+    versions: one for a whole tile inside every tensor it indexes, lowered with the
+    tile's static size (no padded loads, no clamped stores), and the other one for
+    any tile. A contraction in the body otherwise pads its operands' tiles on every
+    step. ``carried`` are the loop's iteration values, whose types both versions
+    yield. One version where the tile is never partial, or where an extent the
+    whole tile must stay within is known only inside the body."""
+    valid = ctx.block_id_to_valid.get(block_id)
+    if valid is None:
+        return lower_body()
+    tile = ctx.geometry.tile_extent(block_id)
+    offset = ctx.block_id_to_iv[block_id]
+    types = [value.type for value in carried]
+    placeholder = arith_d.ConstantOp(ir.IntegerType.get_signless(1), 1)
+    if_op = scf_d.IfOp(placeholder.result, types, has_else=True)
+    checks: list[tuple[int | ir.Value, int]] = []
+    ctx.whole_tiles[block_id] = checks
+    del ctx.block_id_to_valid[block_id]
+    try:
+        with ir.InsertionPoint(if_op.then_block):
+            scf_d.YieldOp(_cast_to(lower_body(), types))
+    finally:
+        del ctx.whole_tiles[block_id]
+        ctx.block_id_to_valid[block_id] = valid
+    with ir.InsertionPoint(if_op):
+        extents = [
+            (_before(ctx, extent, if_op), bias)
+            for extent, bias in dict.fromkeys(checks)
+        ]
+    if any(extent is None for extent, _ in extents):
+        if_op.operation.erase()
+        placeholder.operation.erase()
+        return lower_body()
+    with ir.InsertionPoint(if_op.else_block):
+        scf_d.YieldOp(_cast_to(lower_body(), types))
+    with ir.InsertionPoint(if_op):
+        condition = arith_d.cmpi(
+            arith_d.CmpIPredicate.eq, ctx.as_index(valid), ctx.index_const(tile)
+        )
+        for extent, bias in extents:
+            last = arith_d.addi(offset, ctx.index_const(bias + tile))
+            inside = arith_d.cmpi(arith_d.CmpIPredicate.sle, last, ctx.as_index(extent))
+            condition = arith_d.andi(condition, inside)
+    if_op.operation.operands[0] = condition
+    placeholder.operation.erase()
+    return list(if_op.results)
+
+
+def _before(
+    ctx: BuildContext, extent: int | ir.Value, op: ir.OpView
+) -> int | ir.Value | None:
+    """``extent``, or an equal value defined before ``op`` (at the insertion point)
+    for one defined in its regions: the size of a dim of a value from before it,
+    through the dynamic sizes of an expanded shape. ``None`` if there is none."""
+    if not _inside(extent, op):
+        return extent
+    owner = extent.owner
+    if not isinstance(owner, ir.Block) and owner.name == "tensor.dim":
+        source, index = owner.operands
+        dim = ctx.index_facts(index)
+        if dim.low is None or dim.low != dim.high:
+            return None
+        position = dim.low
+        if _inside(source, op):
+            expand = source.owner
+            if isinstance(expand, ir.Block) or expand.name != "tensor.expand_shape":
+                return None
+            static = list(
+                ir.DenseI64ArrayAttr(expand.attributes["static_output_shape"])
+            )
+            if static[position] != ir.ShapedType.get_dynamic_size():
+                return static[position]
+            dynamic = sum(
+                1
+                for size in static[:position]
+                if size == ir.ShapedType.get_dynamic_size()
+            )
+            return _before(ctx, expand.operands[1 + dynamic], op)
+        return tensor_d.DimOp(source, ctx.index_const(position)).result
+    return None
+
+
+def _inside(value: int | ir.Value, op: ir.OpView) -> bool:
+    """Whether ``value`` is defined in one of ``op``'s regions."""
+    if isinstance(value, int):
+        return False
+    owner = value.owner
+    current = owner.owner if isinstance(owner, ir.Block) else owner
+    while current is not None:
+        current = current.operation
+        if current == op.operation:
+            return True
+        current = current.parent
+    return False
+
+
+def _cast_to(values: list[ir.Value], types: list[ir.Type]) -> list[ir.Value]:
+    return [
+        value if value.type == type_ else tensor_d.CastOp(type_, value).result
+        for value, type_ in zip(values, types, strict=True)
+    ]
 
 
 def _running_nodes(

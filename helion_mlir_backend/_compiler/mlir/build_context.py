@@ -95,6 +95,12 @@ class BuildContext:
     (``programs_dims``; marked on the entry's arguments)."""
     tensor_bounds: frozenset[int] = frozenset()
     """Block ids of the loops with a bound read from a tensor."""
+    whole_tiles: dict[int, list[tuple[int | ir.Value, int]]] = field(
+        default_factory=dict
+    )
+    """Block ids lowered as whole tiles in the version of their loop's body that
+    runs where the tile is whole, each with the extents (and offsets) its tiles must
+    stay within there: the version's condition (``loops._whole_version``)."""
 
     mlir_module: ir.Module | None = None
     mlir_context: ir.Context | None = None

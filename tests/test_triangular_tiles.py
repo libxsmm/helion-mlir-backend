@@ -3,6 +3,9 @@ results on the CPU, including partial tiles."""
 
 from __future__ import annotations
 
+import logging
+import operator
+
 import helion
 import helion.language as hl
 from mlir import ir
@@ -643,3 +646,168 @@ def test_a_start_from_a_scalar_of_unknown_sign_is_refused() -> None:
     """A runtime int may be negative, unlike a tensor's size."""
     with pytest.raises(UnsupportedOperationError, match="before the tensor"):
         _dynamic(row_halves_scaled, 16)(torch.randn(100, 16), 40)
+
+
+# --- whole tiles of loops with runtime bounds --------------------------------------
+
+
+def halves_matmul(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """A contraction in an inner loop with runtime bounds: its whole tiles run a
+    version without padded operands."""
+    m, k = x.size(0), hl.specialize(x.size(1))
+    hl.specialize(w.size(0))
+    n = hl.specialize(w.size(1))
+    out = torch.empty(m, n, dtype=torch.float32)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            acc = hl.zeros([tm, n], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = acc + x[tm, tk] @ w[tk, :]
+            out[tm, :] = acc
+    return out
+
+
+def halves_scaled(x: torch.Tensor) -> torch.Tensor:
+    """No contraction: one version."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2
+    return out
+
+
+def _versions(text: str) -> tuple[int, int]:
+    """``scf.if`` ops and padded tiles of the front end's IR."""
+    return text.count("scf.if"), text.count("tensor.pad")
+
+
+@pytest.mark.parametrize("block", [16, 32])
+def test_whole_tiles_of_runtime_bounds_run_unpadded(
+    caplog: pytest.LogCaptureFixture, block: int
+) -> None:
+    """Whole tiles (m = 1024: halves of 512 rows) and partial ones (the other
+    counts), a half of no rows included; both versions give torch's values, and
+    the grid of halves still runs in parallel (its shared output stays in place
+    through the versions)."""
+    from tests.test_grid_programs import _DRIVER
+    from tests.test_grid_programs import _path
+
+    from helion_mlir_backend import generate_mlir
+
+    caplog.set_level(logging.DEBUG, _DRIVER)
+    kernel = _dynamic(halves_matmul, block, 16)
+    w = torch.randn(64, 48)
+    ifs, pads = _versions(str(generate_mlir(kernel, [torch.randn(100, 64), w])))
+    assert (ifs, pads) == (1, 1)  # The whole version has no pad, the other one has.
+    for m in (1, 31, 33, 100, 1024, 1025):
+        x = torch.randn(m, 64, generator=torch.Generator().manual_seed(m))
+        check_kernel(kernel, operator.matmul, [x, w], atol=1e-4, rtol=1e-4)
+    assert set(_path(caplog)) == {"the grid runs in parallel"}
+
+
+def test_whole_tiles_need_a_contraction() -> None:
+    from helion_mlir_backend import generate_mlir
+
+    kernel = _dynamic(halves_scaled, 16)
+    assert _versions(str(generate_mlir(kernel, [torch.randn(100, 16)])))[0] == 0
+
+
+def matmul_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    m, k = x.size(0), x.size(1)
+    out = torch.empty(m, w.size(1), dtype=torch.float32)
+    for tn in hl.tile(w.size(1)):
+        for tm in hl.tile(m):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = acc + x[tm, tk] @ w[tk, tn]
+            out[tm, tn] = acc
+    return out
+
+
+def test_static_bounds_keep_one_version() -> None:
+    """With static shapes the inner loop's bounds are constants: unchanged."""
+    from helion_mlir_backend import generate_mlir
+
+    kernel = _kernel(matmul_rows, 16, 16, 16)
+    text = str(generate_mlir(kernel, [torch.randn(100, 64), torch.randn(64, 48)]))
+    assert _versions(text)[0] == 0
+
+
+@pytest.mark.parametrize("m", [1, 16, 33, 100])
+def test_whole_tiles_of_a_runtime_size(m: int) -> None:
+    """``hl.tile(m)`` inside a grid: the tiles are whole except a partial last one
+    (none for m = 16), whose whole-tile test fails at run time."""
+    kernel = _dynamic(matmul_rows, 16, 16, 16)
+    x = torch.randn(m, 64, generator=torch.Generator().manual_seed(m))
+    w = torch.randn(64, 48)
+    check_kernel(kernel, operator.matmul, [x, w], atol=1e-4, rtol=1e-4)
+
+
+def halves_matmul_of_a_view(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """:func:`halves_matmul` on rows read through a host view of ``x``, as a fused
+    MLP reads its activation: the view's row count is known inside the loop only."""
+    m, pairs = x.size(0), hl.specialize(x.size(1))
+    hl.specialize(x.size(2))
+    hl.specialize(w.size(0))
+    n = hl.specialize(w.size(1))
+    rows = x.view(m, pairs * 2)
+    out = torch.empty(m, n, dtype=torch.float32)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            acc = hl.zeros([tm, n], dtype=torch.float32)
+            for tk in hl.tile(pairs * 2):
+                acc = acc + rows[tm, tk] @ w[tk, :]
+            out[tm, :] = acc
+    return out
+
+
+@pytest.mark.isolated
+def test_whole_tiles_of_a_view_stay_inside_it() -> None:
+    """Regression: the extent of the view was defined in the loop's body, the whole
+    version was dropped, and the body lowered again still as whole tiles: the
+    partial last tile read and wrote past the rows (a crash in native calls)."""
+    from helion_mlir_backend import generate_mlir
+
+    kernel = _dynamic(halves_matmul_of_a_view, 16, 16)
+    w = torch.randn(64, 48)
+    text = str(generate_mlir(kernel, [torch.randn(100, 32, 2), w]))
+    assert _versions(text) == (1, 1)
+    for m in (1, 33, 100, 1025, 1025, 100):  # again: native calls
+        x = torch.randn(m, 32, 2, generator=torch.Generator().manual_seed(m))
+        check_kernel(
+            kernel, lambda a, b: a.view(a.size(0), -1) @ b, [x, w], atol=1e-4, rtol=1e-4
+        )
+
+
+@pytest.mark.isolated
+def test_whole_tiles_without_an_extent_before_the_loop_keep_one_version() -> None:
+    """Pinned: where no extent the whole tile must stay within has a value before
+    the loop, the whole version is dropped and the body lowers once more as the
+    padded one, with the tile's valid size back in place (else its partial tiles
+    would read and write past the rows). Forced here: no extent has one."""
+    from helion_mlir_backend import generate_mlir
+    from helion_mlir_backend._compiler.mlir.lowering import loops
+
+    w = torch.randn(64, 48)
+    cases = (
+        (halves_matmul, (64,), operator.matmul),
+        (halves_matmul_of_a_view, (32, 2), lambda a, b: a.view(a.size(0), -1) @ b),
+    )
+    before = loops._before
+    loops._before = lambda _ctx, extent, _op: (
+        extent if isinstance(extent, int) else None
+    )
+    try:
+        for fn, columns, expected in cases:
+            kernel = _dynamic(fn, 16, 16)
+            text = str(generate_mlir(kernel, [torch.randn(100, *columns), w]))
+            assert _versions(text) == (0, 1)
+            for m in (1, 33, 100, 1024, 1025, 100):  # again: native calls
+                x = torch.randn(m, *columns, generator=torch.Generator().manual_seed(m))
+                check_kernel(kernel, expected, [x, w], atol=1e-4, rtol=1e-4)
+    finally:
+        loops._before = before

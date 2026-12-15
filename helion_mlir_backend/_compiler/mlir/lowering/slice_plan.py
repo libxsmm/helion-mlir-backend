@@ -581,6 +581,11 @@ def tile_window(
     high = ctx.index_facts(end).high
     if isinstance(extent, int) and high is not None and high + bias <= extent:
         return offset, size, tile
+    # A whole tile's version runs only where the tile is inside the tensor, too.
+    checks = ctx.whole_tiles.get(block_id)
+    if checks is not None:
+        checks.append((extent, bias))
+        return offset, size, tile
     d0 = ir.AffineDimExpr.get(0)
     if isinstance(extent, int):
         limit, limit_operands = ir.AffineConstantExpr.get(extent), []
