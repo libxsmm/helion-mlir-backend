@@ -347,6 +347,91 @@ def test_untaken_branch_forms(tmp_path, body: str, metadata_only: bool) -> None:
     assert torch.equal(result, expected) and result.shape == expected.shape
 
 
+@helion.kernel(
+    backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[8])
+)
+def plus_optional(x: torch.Tensor, extra: torch.Tensor | None) -> torch.Tensor:
+    """An optional tensor whose size is specialized only when it is given."""
+    out = torch.empty_like(x)
+    if extra is not None:
+        hl.specialize(extra.size(0))
+    for tile in hl.tile(x.size(0)):
+        value = x[tile]
+        if extra is not None:
+            value = value + extra[tile]
+        out[tile] = value
+    return out
+
+
+def test_specialized_optional_tensor_runs_natively() -> None:
+    x, extra = torch.randn(16), torch.randn(16)
+    for given, expected in ((None, x), (extra, x + extra)):
+        assert torch.equal(plus_optional(x, given), expected)
+        run = _run(plus_optional, [x, given])
+        assert type(run).__name__ == "KernelRun"
+        before = run.native_calls
+        for _ in range(3):
+            assert torch.equal(plus_optional(x, given), expected)
+        assert run.native_calls == before + 3
+
+
+def test_specialized_optional_tensor_given_to_a_plan_without_it() -> None:
+    """Bound without it, the native call refuses a call with it; the general path
+    then runs the untyped branch, which raises: never a result without it."""
+    x, extra = torch.randn(16), torch.randn(16)
+    bound = plus_optional.bind((x, None))
+    assert torch.equal(bound(x, None), x)
+    before = bound._run.native_calls
+    with pytest.raises(Exception, match="specialize|kernel"):
+        bound(x, extra)
+    assert bound._run.native_calls == before
+    assert torch.equal(plus_optional(x, extra), x + extra)
+
+
+_UNTAKEN_SPECIALIZE = """
+import torch, helion, helion.language as hl
+@helion.kernel(backend="mlir", static_shapes=True, config=helion.Config(block_sizes=[8]))
+def k(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    if out is None:
+        result = torch.empty_like(x)
+    else:
+        {body}
+        result = out
+    for tile in hl.tile(x.size(0)):
+        result[tile] = x[tile] + 1.0
+    return result
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "metadata_only"),
+    [
+        pytest.param("hl.specialize(out.size(0))", True, id="size"),
+        pytest.param("hl.specialize(out.shape[0])", True, id="shape_item"),
+        pytest.param("hl.specialize((out.size(0), x.size(0)))", True, id="sizes"),
+        pytest.param("hl.specialize(out.size(0) + 1)", False, id="arithmetic"),
+        pytest.param("hl.specialize(out.sum())", False, id="data"),
+        pytest.param("hl.specialize(unknown.size(0))", False, id="unknown_name"),
+        pytest.param("print(out.size(0))", False, id="other_call"),
+        pytest.param("out.size(0)", False, id="bare_size"),
+    ],
+)
+def test_untaken_branch_specialize_forms(
+    tmp_path, body: str, metadata_only: bool
+) -> None:
+    import importlib.util
+
+    path = tmp_path / "untaken_specialize.py"
+    path.write_text(_UNTAKEN_SPECIALIZE.replace("{body}", body))
+    spec = importlib.util.spec_from_file_location(f"untaken_{id(path)}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    x = torch.zeros(16)
+    bound = module.k.bind((x, None))
+    assert torch.equal(bound(x, None), x + 1.0)
+    assert (type(bound._run).__name__ == "KernelRun") is metadata_only
+
+
 @helion.kernel(backend="mlir", static_shapes=True, config=_cfg(1, 8))
 def like_template(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)

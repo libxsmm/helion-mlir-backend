@@ -414,12 +414,14 @@ class _MetadataOnly:
         return isinstance(stmt, ast.Pass)
 
     def _untyped(self, stmt: ast.stmt, names: set[str]) -> bool:
-        """An untyped statement: ``pass``, or ``name = `` a name, a constant, a
-        tuple or list of them, a metadata attribute of a name, or a
-        ``torch.empty``/``torch.empty_like`` of those (no arithmetic, no
-        other call)."""
+        """An untyped statement: ``pass``, ``hl.specialize`` of a size of a
+        name, or ``name = `` a name, a constant, a tuple or list of them, a
+        metadata attribute of a name, or a ``torch.empty``/``torch.empty_like``
+        of those (no arithmetic, no other call)."""
         if isinstance(stmt, ast.Pass):
             return True
+        if isinstance(stmt, ast.Expr):
+            return self._specialized_size(stmt.value, names)
         if not (
             isinstance(stmt, ast.Assign)
             and all(isinstance(t, ast.Name) for t in stmt.targets)
@@ -428,6 +430,59 @@ class _MetadataOnly:
             return False
         names.update(t.id for t in stmt.targets)  # type: ignore[attr-defined]
         return True
+
+    def _specialized_size(self, node: ast.expr, names: set[str]) -> bool:
+        """``hl.specialize`` of sizes of known names (``x.size(0)``, ``x.shape``,
+        ``x.shape[0]``). Run untyped it raises, as outside of a kernel; it never
+        runs natively: a call whose arguments differ from the plan's in what
+        they are (a tensor for ``None``) takes the general path."""
+        from helion.language.constexpr import specialize
+
+        if not (
+            isinstance(node, ast.Call)
+            and len(node.args) == 1
+            and not node.keywords
+            and self._names_specialize(node.func, specialize)
+        ):
+            return False
+        (arg,) = node.args
+        sizes = arg.elts if isinstance(arg, (ast.Tuple, ast.List)) else [arg]
+        return bool(sizes) and all(self._size_of(size, names) for size in sizes)
+
+    def _names_specialize(self, func: ast.expr, specialize: object) -> bool:
+        if isinstance(func, ast.Name):
+            return self.namespace.get(func.id) is specialize
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == "specialize"
+            and isinstance(func.value, ast.Name)
+            and getattr(self.namespace.get(func.value.id), "specialize", None)
+            is specialize
+        )
+
+    @staticmethod
+    def _size_of(node: ast.expr, names: set[str]) -> bool:
+        """``x.size(i)``, ``x.size()``, ``x.shape`` or ``x.shape[i]`` of a known
+        name, with constant ``i``."""
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.slice, ast.Constant) and _MetadataOnly._size_of(
+                node.value, names
+            )
+        if isinstance(node, ast.Attribute):
+            return (
+                node.attr == "shape"
+                and isinstance(node.value, ast.Name)
+                and node.value.id in names
+            )
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "size"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in names
+            and not node.keywords
+            and all(isinstance(a, ast.Constant) for a in node.args)
+        )
 
     def _plain(self, node: ast.expr, names: set[str], allocation: bool = False) -> bool:
         if isinstance(node, ast.Constant):
