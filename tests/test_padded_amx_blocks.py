@@ -8,6 +8,8 @@ zeros over all of K."""
 
 from __future__ import annotations
 
+import ctypes
+import mmap
 import re
 
 import helion
@@ -470,3 +472,40 @@ def test_ragged_rows_match_whole_tiles(m: int) -> None:
     assert torch.equal(out, ref)
     exact = (a.float() @ b.float()).to(torch.bfloat16)
     torch.testing.assert_close(out, exact, atol=0.1, rtol=1.6e-2)
+
+
+def _before_unmapped(tensor: Tensor, keep: list[object]) -> Tensor:
+    """A copy of ``tensor`` that ends where 4 MiB of pages without any access begin,
+    so a read past its end faults at once. ``keep`` holds the mapping."""
+    size = tensor.numel() * tensor.element_size()
+    guard = 4 << 20
+    total = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE + guard
+    buffer = mmap.mmap(-1, total)
+    start = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+    libc = ctypes.CDLL(None)
+    assert libc.mprotect(ctypes.c_void_p(start + total - guard), guard, 0) == 0
+    keep.append(buffer)
+    copy = torch.frombuffer(
+        buffer, dtype=torch.uint8, count=size, offset=total - guard - size
+    )
+    return copy.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+
+
+@amx_host_only
+@pytest.mark.isolated
+@pytest.mark.parametrize(
+    ("m", "k", "n"),
+    # The edge block of 100 rows starts 4 rows before their end; also the sizes of
+    # a model's linear that read past its rows.
+    [(100, 256, 128), (36, 256, 128), (4, 256, 128), (100, 8192, 2048)],
+)
+def test_ragged_rows_read_nothing_past_them(m: int, k: int, n: int) -> None:
+    """Regression: the rows of a partial tile's edge block were sliced with a size that
+    is negative where the block lies past the rows; loop-invariant code motion moved that
+    slice out of its guard, and its copy read past the rows (a fault when the next page
+    is unmapped)."""
+    a, b, a3, b4 = _operands(m, k, n)
+    kernel = _kernel(False, int(a3.shape[1]))
+    keep: list[object] = []
+    out = kernel(_before_unmapped(a3, keep), b4).reshape(m, -1)
+    assert torch.equal(out, kernel(a3.clone(), b4).reshape(m, -1))

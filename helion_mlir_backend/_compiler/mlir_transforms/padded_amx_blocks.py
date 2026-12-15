@@ -355,13 +355,17 @@ def _split_block(
                 ).result
             )
         with ir.InsertionPoint(inner.else_block):
+            # The guards make 0 < rest < AMX_BLOCK here. Clamped all the same:
+            # loop-invariant code motion may hoist the slice and the pad out of
+            # the guards, and then they must still be valid (read nothing).
+            edge = arith.MinSIOp(arith.MaxSIOp(rest, zero).result, block).result
             static_sizes = list(src_type.shape)
             static_sizes[dim] = dynamic
             rows = tensor.ExtractSliceOp(
                 ir.RankedTensorType.get(static_sizes, src_type.element_type),
                 source,
                 [],
-                [rest],
+                [edge],
                 [],
                 static_offsets,
                 static_sizes,
@@ -373,7 +377,7 @@ def _split_block(
                 block_type,
                 rows,
                 [],
-                [arith.SubIOp(block, rest).result],
+                [arith.SubIOp(block, edge).result],
                 [0] * rank,
                 static_high,
             )
