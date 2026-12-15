@@ -474,6 +474,31 @@ _LEAF = IndexFacts(64, 0, 448)
             IndexFacts(1, 32, None),
         ),
         (lambda p, c: arith.XOrIOp(p, c(1)).result, IndexFacts()),
+        (lambda p, c: arith.MulIOp(p, p).result, IndexFacts(4096, 0, 448 * 448)),
+        (
+            lambda p, c: arith.MulIOp(p, arith.SubIOp(p, c(64)).result).result,
+            IndexFacts(4096, -64 * 448, 448 * 384),
+        ),
+        (
+            lambda p, c: arith.MulIOp(p, arith.XOrIOp(p, c(1)).result).result,
+            IndexFacts(64),
+        ),
+        (
+            lambda p, c: (
+                arith.MulIOp(
+                    p, arith.MaxSIOp(arith.XOrIOp(p, c(64)).result, c(32)).result
+                ).result
+            ),
+            IndexFacts(64, 0, None),
+        ),
+        (
+            lambda p, c: (
+                arith.MulIOp(
+                    c(-2), arith.MaxSIOp(arith.XOrIOp(p, c(64)).result, c(32)).result
+                ).result
+            ),
+            IndexFacts(2, None, -64),
+        ),
     ],
     ids=[
         "add",
@@ -487,6 +512,11 @@ _LEAF = IndexFacts(64, 0, 448)
         "min",
         "max-of-unknown",
         "other",
+        "mul-values",
+        "mul-values-of-either-sign",
+        "mul-unknown",
+        "mul-not-negative-unbounded",
+        "mul-negative-constant-unbounded",
     ],
 )
 def test_index_facts(build: object, expected: IndexFacts) -> None:
@@ -508,3 +538,67 @@ def test_a_lower_bound_that_may_be_negative_is_refused() -> None:
     wrong rows."""
     with pytest.raises(UnsupportedOperationError, match="before the tensor"):
         _kernel(behind_any_row, 16, 8)(torch.randn(64, 16), hl.constexpr(16))
+
+
+# --- bounds from runtime sizes -------------------------------------------------------
+
+
+def _dynamic(fn: object, *block_sizes: int) -> object:
+    return helion.kernel(
+        fn, backend="mlir", static_shapes=False, config=_config(*block_sizes)
+    )
+
+
+def row_halves(x: torch.Tensor) -> torch.Tensor:
+    """Rows in two halves, one per iteration of the outer loop: the inner loop's
+    bounds are products of its position and a runtime size."""
+    m = x.size(0)
+    out = torch.empty_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half, half + th.begin * (m - half)):
+            out[tm, :] = x[tm, :] * 2
+    return out
+
+
+@pytest.mark.parametrize("fn", [row_halves])
+@pytest.mark.parametrize("block", [16, 32])
+def test_inner_bounds_from_runtime_sizes(fn: object, block: int) -> None:
+    """Ragged row counts, a half of 0 rows included (m below 64)."""
+    kernel = _dynamic(fn, block)
+    for m in (1, 31, 33, 100, 1025, 2048):
+        x = torch.randn(m, 16, generator=torch.Generator().manual_seed(m))
+        check_kernel(kernel, lambda a: a * 2, [x], exact=True)
+
+
+def row_halves_shifted(x: torch.Tensor) -> torch.Tensor:
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    for th in hl.tile(2, block_size=1):
+        half = m // 64 * 32
+        for tm in hl.tile(th.begin * half + half - 32, m):
+            out[tm, :] = x[tm, :] * 2
+    return out
+
+
+def row_halves_scaled(x: torch.Tensor, n: int) -> torch.Tensor:
+    m = x.size(0)
+    out = torch.zeros_like(x)
+    for th in hl.tile(2, block_size=1):
+        for tm in hl.tile(th.begin * n, m):
+            out[tm, :] = x[tm, :] * 2
+    return out
+
+
+@pytest.mark.isolated
+def test_a_runtime_start_that_can_be_negative_is_refused() -> None:
+    """``half - 32`` is below 0 for fewer than 64 rows."""
+    with pytest.raises(UnsupportedOperationError, match="before the tensor"):
+        _dynamic(row_halves_shifted, 16)(torch.randn(100, 16))
+
+
+@pytest.mark.isolated
+def test_a_start_from_a_scalar_of_unknown_sign_is_refused() -> None:
+    """A runtime int may be negative, unlike a tensor's size."""
+    with pytest.raises(UnsupportedOperationError, match="before the tensor"):
+        _dynamic(row_halves_scaled, 16)(torch.randn(100, 16), 40)

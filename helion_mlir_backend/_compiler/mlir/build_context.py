@@ -13,6 +13,7 @@ from mlir.dialects import tensor as tensor_d
 import mlir.ir as ir
 
 from .analysis.index_facts import IndexFacts
+from .analysis.index_facts import expr_facts
 from .analysis.index_facts import index_facts
 from .lowering.tensor_state import TensorState
 from .sizes import Sizes
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from helion._compiler.compile_environment import CompileEnvironment
     from helion._compiler.host_function import HostFunction
     from helion.runtime.config import Config
+    import sympy
     import torch.fx
 
     from .analysis.contractions import ContractionPlan
@@ -276,6 +278,17 @@ class BuildContext:
             [ir.AffineConstantExpr.get(size), d1 - d0], [offset, self.as_index(end)]
         )
 
+    def _size_facts(self, symbol: sympy.Symbol) -> IndexFacts:
+        """A host tensor's size isn't negative; nothing is known of other symbols."""
+        from helion._compiler.variable_origin import TensorSizeOrigin
+
+        origin = self.host_function.expr_to_origin.get(symbol)
+        if (origin is not None and isinstance(origin.origin, TensorSizeOrigin)) or any(
+            symbol in self.sizes.ref(name) for name in self.signature.refs
+        ):
+            return IndexFacts(low=0)
+        return IndexFacts()
+
     def index_facts(self, value: int | ir.Value) -> IndexFacts:
         """What is known of ``value``, as a multiple and bounds, from the loops it is
         built from."""
@@ -283,6 +296,13 @@ class BuildContext:
         def known(candidate: ir.Value) -> IndexFacts | None:
             if candidate in self.sizes.added:
                 return IndexFacts(low=0)
+            for key, scalar in self.scalars.items():
+                if scalar == candidate and self.signature is not None:
+                    arg = self.signature.scalars.get(key)
+                    if arg is not None and arg.is_size:
+                        return IndexFacts(low=0)
+                    if arg is not None and arg.expr is not None:
+                        return expr_facts(self.sizes.expr(arg.expr), self._size_facts)
             for block_id, offset in self.block_id_to_iv.items():
                 if offset != candidate:
                     continue

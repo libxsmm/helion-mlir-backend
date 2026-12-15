@@ -10,10 +10,13 @@ masked loads need (:meth:`BuildContext.bind_loop`, ``tile_window``).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import reduce
 from math import gcd
 from typing import TYPE_CHECKING
 
 from mlir import ir
+import sympy
+from torch.utils._sympy import functions as sympy_functions
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -52,6 +55,23 @@ def _scale(a: IndexFacts, factor: int) -> IndexFacts:
         a.low * factor if a.low is not None else None,
         a.high * factor if a.high is not None else None,
     )
+
+
+def _multiply(a: IndexFacts, b: IndexFacts) -> IndexFacts:
+    """``a`` times ``b``: the products of their bounds where those are known. Two
+    values that are not below 0 have a product that is not below either low bound's
+    product, also without high bounds (a runtime size times a loop position)."""
+    for factor, other in ((a, b), (b, a)):
+        if factor.low is not None and factor.low == factor.high:
+            return _scale(other, factor.low)
+    multiple = a.multiple * b.multiple
+    bounds = (a.low, a.high, b.low, b.high)
+    if all(bound is not None for bound in bounds):
+        products = [x * y for x in (a.low, a.high) for y in (b.low, b.high)]
+        return IndexFacts(multiple, min(products), max(products))
+    if a.low is not None and b.low is not None and a.low >= 0 and b.low >= 0:
+        return IndexFacts(multiple, a.low * b.low)
+    return IndexFacts(multiple)
 
 
 def _constant(value: int) -> IndexFacts:
@@ -100,6 +120,34 @@ def _affine_facts(
         expr.rhs, ir.AffineConstantExpr
     ):
         return _scale(_affine_facts(expr.lhs, operands, dims), expr.rhs.value)
+    if isinstance(expr, ir.AffineMulExpr):
+        return _multiply(
+            _affine_facts(expr.lhs, operands, dims),
+            _affine_facts(expr.rhs, operands, dims),
+        )
+    return IndexFacts()
+
+
+def expr_facts(
+    expr: sympy.Expr, symbol: Callable[[sympy.Symbol], IndexFacts]
+) -> IndexFacts:
+    """Facts of a size expression, from ``symbol``'s facts of its symbols through
+    ``+``, ``*``, ``//`` by a constant, ``min`` and ``max``."""
+    if expr.is_Integer:
+        return _constant(int(expr))
+    if expr.is_Symbol:
+        return symbol(expr)
+    args = [expr_facts(arg, symbol) for arg in expr.args]
+    if isinstance(expr, sympy.Add):
+        return reduce(_add, args)
+    if isinstance(expr, sympy.Mul):
+        return reduce(_multiply, args)
+    if isinstance(expr, (sympy.Max, sympy_functions.Max)):
+        return reduce(_max, args)
+    if isinstance(expr, (sympy.Min, sympy_functions.Min)):
+        return reduce(_min, args)
+    if isinstance(expr, sympy_functions.FloorDiv) and expr.args[1].is_Integer:
+        return _floordiv(args[0], int(expr.args[1]))
     return IndexFacts()
 
 
@@ -138,9 +186,11 @@ def index_facts(
         for position in (0, 1):
             if (factor := constant(position)) is not None:
                 return _scale(args[1 - position], factor)
-        return IndexFacts(args[0].multiple * args[1].multiple)
+        return _multiply(args[0], args[1])
     if name == "tensor.dim":
         return IndexFacts(low=0)
+    if name == "arith.index_cast" and isinstance(value.type, ir.IndexType):
+        return args[0]
     if name in ("arith.floordivsi", "arith.divsi", "arith.divui") and (
         divisor := constant(1)
     ):
