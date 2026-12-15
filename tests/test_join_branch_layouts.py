@@ -215,7 +215,8 @@ def test_tiles_that_dont_divide_a_row_keep_their_stride(fn, buffer: str) -> None
     results = [result for result in results if buffer in result]
     assert results
     for result in results:
-        assert "1], offset" in result or "1]>" in result
+        # A unit stride, or the identity layout (bufferization may give that).
+        assert "1], offset" in result or "1]>" in result or "strided" not in result
 
 
 @pytest.mark.parametrize(
