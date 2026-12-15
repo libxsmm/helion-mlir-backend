@@ -88,6 +88,19 @@ def _floordiv(a: IndexFacts, divisor: int) -> IndexFacts:
     )
 
 
+def _truncdiv(a: IndexFacts, divisor: int) -> IndexFacts:
+    """Rounded toward zero, as ``arith.divsi`` divides: a bound below 0 rounds up."""
+    if divisor <= 0:
+        return IndexFacts()
+
+    def quotient(bound: int | None) -> int | None:
+        if bound is None:
+            return None
+        return bound // divisor if bound >= 0 else -(-bound // divisor)
+
+    return IndexFacts(_floordiv(a, divisor).multiple, quotient(a.low), quotient(a.high))
+
+
 def _max(a: IndexFacts, b: IndexFacts) -> IndexFacts:
     """Either value, so their common multiple; at least the larger known low bound."""
     lows = [x.low for x in (a, b) if x.low is not None]
@@ -163,8 +176,8 @@ def expr_facts(
 def index_facts(
     value: int | ir.Value, known: Callable[[ir.Value], IndexFacts | None]
 ) -> IndexFacts:
-    """Facts of ``value``, from constants through ``+``, ``-``, ``*`` and ``//`` by a
-    constant, ``min``, ``max`` and ``affine.apply``; ``known`` gives those of a loop's
+    """Facts of ``value``, from constants through ``+``, ``-``, ``*`` and division by
+    a constant, ``min``, ``max`` and ``affine.apply``; ``known`` gives those of a loop's
     position or a size (``None`` for any other value)."""
     if isinstance(value, int):
         return _constant(value)
@@ -200,8 +213,15 @@ def index_facts(
         return IndexFacts(low=0)
     if name == "arith.index_cast" and isinstance(value.type, ir.IndexType):
         return args[0]
-    if name in ("arith.floordivsi", "arith.divsi", "arith.divui") and (
-        divisor := constant(1)
+    if name == "arith.floordivsi" and (divisor := constant(1)):
+        return _floordiv(args[0], divisor)
+    if name == "arith.divsi" and (divisor := constant(1)):
+        return _truncdiv(args[0], divisor)
+    if (
+        name == "arith.divui"
+        and (divisor := constant(1))
+        and args[0].low is not None
+        and args[0].low >= 0  # A negative value divides as a large unsigned one.
     ):
         return _floordiv(args[0], divisor)
     if name == "arith.maxsi":

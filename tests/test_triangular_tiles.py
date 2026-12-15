@@ -555,6 +555,88 @@ def test_index_facts(build: object, expected: IndexFacts) -> None:
     assert _facts_of(build, _LEAF) == expected
 
 
+_DIVISIONS = {
+    "floordivsi": (arith.FloorDivSIOp, operator.floordiv),
+    "divsi": (arith.DivSIOp, lambda x, d: -(-x // d) if x < 0 else x // d),
+    "divui": (arith.DivUIOp, lambda x, d: (x % 2**64) // d),
+}
+
+
+def _division_facts(op: str, leaf: IndexFacts, divisor: int) -> IndexFacts:
+    divide = _DIVISIONS[op][0]
+    return _facts_of(lambda p, c: divide(p, c(divisor)).result, leaf)
+
+
+@pytest.mark.parametrize(
+    ("op", "leaf", "divisor", "expected"),
+    [
+        ("divsi", IndexFacts(1, -5, -1), 2, IndexFacts(1, -2, 0)),
+        ("floordivsi", IndexFacts(1, -5, -1), 2, IndexFacts(1, -3, -1)),
+        ("divsi", IndexFacts(1, -1, -1), 2, IndexFacts(1, 0, 0)),
+        ("divsi", IndexFacts(32, -64, 32), 32, IndexFacts(1, -2, 1)),
+        ("divsi", IndexFacts(64, -128, 448), 32, IndexFacts(2, -4, 14)),
+        ("divsi", IndexFacts(1, -7, None), 4, IndexFacts(1, -1, None)),
+        ("divsi", IndexFacts(1, 3, 9), 2, IndexFacts(1, 1, 4)),
+        ("divsi", IndexFacts(1, -5, -1), -2, IndexFacts()),
+        ("divui", IndexFacts(64, 0, 448), 32, IndexFacts(2, 0, 14)),
+        ("divui", IndexFacts(64, -64, 448), 32, IndexFacts()),
+        ("divui", IndexFacts(64, None, 448), 32, IndexFacts()),
+    ],
+    ids=[
+        "trunc-negative",
+        "floor-negative",
+        "trunc-minus-one",
+        "trunc-exact-multiples",
+        "trunc-multiple-kept",
+        "trunc-no-high",
+        "trunc-positive",
+        "trunc-negative-divisor",
+        "unsigned-not-negative",
+        "unsigned-may-be-negative",
+        "unsigned-no-low",
+    ],
+)
+def test_index_facts_of_divisions(
+    op: str, leaf: IndexFacts, divisor: int, expected: IndexFacts
+) -> None:
+    """Regression: ``arith.divsi`` rounds toward zero and ``arith.divui`` reads a
+    negative value as a large one, where the facts rounded down: -1 by 2 was at most
+    -1, not 0."""
+    assert _division_facts(op, leaf, divisor) == expected
+
+
+_RANGES = [
+    IndexFacts(multiple, low, high)
+    for multiple in (1, 2, 4)
+    for low in range(-12, 13, multiple)
+    for high in range(low, 13, multiple)
+]
+
+
+@pytest.mark.parametrize("op", list(_DIVISIONS))
+def test_index_facts_of_divisions_hold_for_every_value(op: str) -> None:
+    """Every quotient of every value of small ranges, both signs, with and without
+    a common multiple, satisfies the facts."""
+    build, divide = _DIVISIONS[op]
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.create()
+        index = ir.IndexType.get()
+        with ir.InsertionPoint(module.body):
+            position = arith.ConstantOp(index, 12345).result
+            for divisor in (1, 2, 3, 4, 8):
+                result = build(position, arith.ConstantOp(index, divisor).result).result
+                for leaf in _RANGES:
+                    facts = index_facts(
+                        result, lambda v, leaf=leaf: leaf if v == position else None
+                    )
+                    for x in range(leaf.low, leaf.high + 1, leaf.multiple):
+                        q = divide(x, divisor)
+                        case = (leaf, divisor, x, q, facts)
+                        assert facts.low is None or facts.low <= q, case
+                        assert facts.high is None or q <= facts.high, case
+                        assert q % (facts.multiple or 2**64) == 0, case
+
+
 def behind_any_row(x: torch.Tensor, window: hl.constexpr) -> torch.Tensor:
     out = torch.empty_like(x)
     for tm in hl.tile(x.size(0)):
