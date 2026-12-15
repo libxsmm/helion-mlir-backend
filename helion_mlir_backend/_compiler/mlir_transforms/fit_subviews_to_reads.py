@@ -103,7 +103,7 @@ def _read_region(
         return None
     if not all(ir.BoolAttr(flag).value for flag in read.in_bounds):
         return None
-    shape = ir.VectorType(read.vector.type).shape
+    shape = ir.VectorType(read.result.type).shape
     permutation = read.permutation_map.value
     if permutation != ir.AffineMap.get_minor_identity(rank, len(shape)):
         return None
@@ -133,7 +133,7 @@ def _is_register_tile(
     and pairs the contractions of such a tile; a taller group (e.g. 64x32, 8
     contractions) is no tile it handles."""
     for use in reads:
-        shape = ir.VectorType(opview(use.owner).vector.type).shape
+        shape = ir.VectorType(opview(use.owner).result.type).shape
         if [size for size in shape if size != 1] != [_TILE, _TILE]:
             return False
     extents = [h - lo for lo, h in zip(low, high, strict=True)]

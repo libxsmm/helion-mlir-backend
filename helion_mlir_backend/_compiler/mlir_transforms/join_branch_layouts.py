@@ -77,7 +77,7 @@ def _is_read_in_pieces(buffer: ir.Value) -> bool:
     reads = [opview(use.owner) for use in buffer.uses]
     return bool(reads) and all(
         isinstance(read, vector.TransferReadOp)
-        and math.prod(ir.VectorType(read.vector.type).shape) < math.prod(shape)
+        and math.prod(ir.VectorType(read.result.type).shape) < math.prod(shape)
         for read in reads
     )
 

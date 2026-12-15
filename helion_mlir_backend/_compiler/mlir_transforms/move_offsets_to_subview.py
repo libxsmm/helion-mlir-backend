@@ -251,7 +251,7 @@ def _move_offsets(
         )
 
     moved = vector.transfer_read(
-        read.vector.type,
+        read.result.type,
         subview,
         indices,
         read.permutation_map,

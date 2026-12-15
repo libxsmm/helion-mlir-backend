@@ -209,7 +209,7 @@ def _drop(read: vector.TransferReadOp, dropped: list[int]) -> None:
         kept = [index for dim, index in enumerate(indices) if dim not in dropped]
         vector_rank = len(read.permutation_map.value.results)
         moved = vector.transfer_read(
-            read.vector.type,
+            read.result.type,
             view,
             kept,
             ir.AffineMapAttr.get(
