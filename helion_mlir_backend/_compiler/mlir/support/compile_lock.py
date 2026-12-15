@@ -10,9 +10,11 @@
 
 It isn't held while that process runs, so kernels are lowered at the same time. Without
 one (no compile timeout) it is held for the whole lowering, which loads dialects as it
-goes. Every other use of the context is single calls into MLIR, which hold the GIL.
-Bindings from llvm-project f2f65acafb421 on release it while passes run and engines are
-created: these then need the lock as well.
+goes. The bindings release the GIL while passes run and engines are created, so these
+hold it as well: a pass manager marks the context multi-threaded while it runs, and a
+fork or an engine (which registers its translations) at that time aborts, the fork in
+its child. Parsing a lowered module holds it too. Every other use of the context is
+single calls into MLIR, which hold the GIL.
 
 Nothing that holds it waits for another thread, and a thread may take it again: building
 a module does, for the context. A trace can't start another compile, which Helion

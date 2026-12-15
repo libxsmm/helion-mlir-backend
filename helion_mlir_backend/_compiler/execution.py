@@ -97,7 +97,8 @@ def _rename_entry(module: ir.Module, entry: str) -> None:
 def inline_module(module: ir.Module) -> ir.Module:
     """Inline phase and helper functions into the entry and update loop-carried
     values in place."""
-    with module.context, ir.Location.unknown():
+    # The passes run without the GIL: see the compile lock.
+    with compile_lock(), module.context, ir.Location.unknown():
         PassManager.parse("builtin.module(inline,canonicalize)").run(module.operation)
         update_carried_values_in_place(module)
         PassManager.parse("builtin.module(canonicalize)").run(module.operation)
@@ -630,7 +631,8 @@ def _compile_entry(
     lowered = _inline_and_lower(module, entry, target, pipeline, stop_at, debug)
     if not full:
         raise LoweringStoppedError(target.name, stop_at)
-    with _stage("JIT compilation"):
+    # The engine registers translations in the shared context: see the compile lock.
+    with _stage("JIT compilation"), compile_lock():
         runner = target.runner(lowered)
     return CompiledEntry(entry, args, runner, target, read_order, *indices)
 
@@ -711,7 +713,8 @@ def _lower(
         raise error
     if output:
         log.debug("lighthouse output:\n%s", output)
-    lowered = ir.Module.parse(result, context=module.context)
+    with compile_lock():
+        lowered = ir.Module.parse(result, context=module.context)
     for line in _take_lowering_log(lowered):
         log.warning("%s", line)
     _warn_from_lowering(lowered)
