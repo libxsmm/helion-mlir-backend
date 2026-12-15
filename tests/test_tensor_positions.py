@@ -304,6 +304,47 @@ def test_padding_of_a_partial_tile_doesnt_store(by: int) -> None:
     assert torch.equal(put_shifted(idx, v, out, hl.constexpr(by)), expected)
 
 
+def put_lanes(x: torch.Tensor, at: torch.Tensor, out: torch.Tensor) -> None:
+    """Each row's 32 lanes from its own position: a tile of 32 rows has as many."""
+    hl.specialize(x.size(1))
+    for rows in hl.tile(x.size(0)):
+        for r in hl.grid(rows.begin, rows.end):
+            out[at[r] + hl.arange(32)] = x[r, :]
+
+
+def put_after_largest(at: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> None:
+    """32 lanes after the largest position of a tile, which may be partial."""
+    for t in hl.tile(at.size(0)):
+        out[at[t].amax(0) + hl.arange(32)] = v[t].sum(0)
+
+
+def put_flat(idx: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> None:
+    for r, c in hl.tile(idx.shape):
+        out[idx[r, c].reshape(-1)] = v[r, c].reshape(-1)
+
+
+@pytest.mark.parametrize("rows", [16, 32, 64])
+def test_lanes_of_a_number_beside_a_partial_tile(rows: int) -> None:
+    """Their lanes are all real, also when the tile has as many rows."""
+    fn = kernel(rows, static=False)(put_lanes)
+    at = torch.randperm(7)[:5] * 32
+    assert_as_reference(fn, torch.randn(5, 32), at, torch.randn(224))
+
+
+@pytest.mark.parametrize("lanes", [16, 32, 64])
+def test_lanes_of_a_number_from_a_reduced_partial_tile(lanes: int) -> None:
+    fn = kernel(lanes, static=False)(put_after_largest)
+    at = torch.tensor([64, 0, 32])
+    assert_as_reference(fn, at, torch.randn(3), torch.randn(128))
+
+
+def test_index_reshaped_from_a_partial_tile_is_refused() -> None:
+    fn = kernel(4, 8, static=False)(put_flat)
+    idx = torch.randperm(60).reshape(6, 10)
+    with pytest.raises(UnsupportedOperationError, match="reshaped from a partial tile"):
+        generate_mlir(fn, [idx, torch.randn(6, 10), torch.randn(60)])
+
+
 # --- positions outside of the dim -----------------------------------------------------
 
 

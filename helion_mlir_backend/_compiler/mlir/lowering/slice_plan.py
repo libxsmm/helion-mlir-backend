@@ -392,24 +392,11 @@ def _real_lanes(
     from ..support.errors import UnsupportedOperationError
     from .padding import may_be_partial
 
-    (lanes,) = ir.RankedTensorType(index.type).shape
     block_id = ctx.env.resolve_block_id(index_node.meta["val"].shape[0])
     if block_id is not None and block_id in ctx.block_id_to_valid:
         return ctx.block_id_to_valid[block_id]
-    if block_id is None and any(
-        ctx.geometry.tile_extent(partial) == lanes for partial in ctx.block_id_to_valid
-    ):
-        raise UnsupportedOperationError(
-            "a tensor index sized by a number over a partial tile",
-            reason=(
-                f"its {lanes} lanes aren't tied to the loop's tile, so the tile's "
-                "padding can't be kept from accessing the tensor"
-            ),
-            alternatives=[
-                "the size from hl.register_block_size",
-                "block sizes that divide the sizes they tile, with static_shapes=True",
-            ],
-        )
+    # A dim of a number of lanes has no padding: Helion doesn't combine it with a
+    # tile's dim, so a tile reaches it only reduced, with its padding left out.
     if may_be_partial(ctx, index_node.meta["val"].shape[0]):
         raise UnsupportedOperationError(
             "a tensor index reshaped from a partial tile",
