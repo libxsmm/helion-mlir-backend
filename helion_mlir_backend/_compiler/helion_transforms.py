@@ -103,10 +103,19 @@ def hoist_loops() -> ir.Module:
     """Schedule: lighthouse's ``hoisting.py[gen=hoist_loops]{target_op=scf.for}``,
     but accumulators stay where upstream's AMX rewrite takes them: in K chunk
     loops around a K loop (``subset_hoist_loops``) and, without a K loop, next to
-    the contraction (``sink_accumulator_reads``)."""
+    the contraction (``sink_accumulator_reads``). Loop-invariant code motion
+    also takes ops out of conditional regions inside the loops (speculation);
+    ``mark_branch_homes`` / ``return_to_branch_homes`` move those back, so
+    every branch inside a loop keeps its own work and buffers, as before LICM
+    looked into branches, whether it runs rarely (e.g. a partial tile) or on
+    most iterations."""
     ht.HelionTransformDialect.load()
     with schedule_boilerplate() as (schedule, named_seq):
+        ht.mark_branch_homes(lh_transform.match_op(named_seq.bodyTarget, "func.func"))
         transform.apply_licm(lh_transform.match_op(named_seq.bodyTarget, "scf.for"))
+        ht.return_to_branch_homes(
+            lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        )
         funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
         for loops in ht.subset_hoist_loops(funcs):
             transform_loop.loop_hoist_loop_invariant_subsets(loops)

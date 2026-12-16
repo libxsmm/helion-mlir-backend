@@ -5,6 +5,8 @@ The op modules are imported before the dialect is loaded: a Python-defined
 dialect only registers the ops defined before it is loaded."""
 
 from .align_operand_rows import align_operand_rows
+from .branch_homes import mark_branch_homes
+from .branch_homes import return_to_branch_homes
 from .broadcast_reduced_scalars import broadcast_reduced_scalars
 from .carried_in_place import carried_in_place
 from .check_programs_in_place import check_programs_in_place
@@ -106,6 +108,7 @@ __all__ = [
     "legalize_for_llvm",
     "loop_bounds",
     "lower_bf16",
+    "mark_branch_homes",
     "mark_operand_packs",
     "mark_overwritten_args",
     "mark_partial_writes",
@@ -127,6 +130,7 @@ __all__ = [
     "read_before_write",
     "read_from_tiles",
     "reduce_periodic_arguments",
+    "return_to_branch_homes",
     "schedule_amx_loads",
     "serial_single_iterations",
     "shield_effects",
