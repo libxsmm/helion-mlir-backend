@@ -63,15 +63,15 @@ def put(idx: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
 
 @kernel(8, 16)
 def put_rows(idx: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    for tb, te in hl.tile(v.shape):
-        out[idx[tb], te] = v[tb, te]
+    for tb, tc in hl.tile(v.shape):
+        out[idx[tb], tc] = v[tb, tc]
     return out
 
 
 @kernel(1, 8)
 def put_in_row(idx: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    for tb, te in hl.tile(v.shape):
-        out[tb.begin, idx[tb.begin, te]] = v[tb.begin, te]
+    for tb, tc in hl.tile(v.shape):
+        out[tb.begin, idx[tb.begin, tc]] = v[tb.begin, tc]
     return out
 
 
@@ -114,8 +114,8 @@ def put_masked(
 def put_rows_masked(
     idx: torch.Tensor, v: torch.Tensor, m: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
-    for tb, te in hl.tile(v.shape):
-        hl.store(out, [idx[tb], te], v[tb, te], extra_mask=m[tb, te])
+    for tb, tc in hl.tile(v.shape):
+        hl.store(out, [idx[tb], tc], v[tb, tc], extra_mask=m[tb, tc])
     return out
 
 
@@ -123,8 +123,8 @@ def put_rows_masked(
 def put_rows_lane_mask(
     idx: torch.Tensor, v: torch.Tensor, m: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:
-    for tb, te in hl.tile(v.shape):
-        hl.store(out, [idx[tb], te], v[tb, te], extra_mask=m[tb][:, None])
+    for tb, tc in hl.tile(v.shape):
+        hl.store(out, [idx[tb], tc], v[tb, tc], extra_mask=m[tb][:, None])
     return out
 
 

@@ -527,8 +527,10 @@ def test_commits_do_not_move_past_memory_accesses(between: str) -> None:
         ("", True, False),
         ("%d = memref.dim %m, %c0 : memref<16xf32>", True, False),
         (
-            "%t = bufferization.to_tensor %m restrict writable"
-            " : memref<16xf32> to tensor<16xf32>",
+            (
+                "%t = bufferization.to_tensor %m restrict writable"
+                " : memref<16xf32> to tensor<16xf32>"
+            ),
             False,
             True,
         ),
