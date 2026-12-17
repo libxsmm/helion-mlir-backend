@@ -11,9 +11,13 @@ from lighthouse.execution.runner import Runner
 from lighthouse.ingress.torch.compile import TorchMemoryManager
 from lighthouse.pipeline.descriptor import Descriptor
 from lighthouse.pipeline.driver import BackendDriver
+import mlir.ir as ir
 
 from ..mlir.support.debug import PIPELINES
 from ..mlir.support.debug import default_pipeline
+from ..mlir.support.errors import MLIRBackendError
+from ..mlir_transforms.grid_schedule import GRID_SCHEDULE_ATTR
+from ..mlir_transforms.grid_schedule import GRID_SCHEDULES
 from ..mlir_transforms.prints import lower_prints_to_libc
 from ..mlir_transforms.prints import warn_print_is_experimental
 from .base import MLIRTarget
@@ -21,10 +25,10 @@ from .base import kernel_name
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Mapping
 
     from helion._compiler.device_ir import DeviceIR
     from helion.autotuner.config_spec import ConfigSpec
-    import mlir.ir as ir
     import torch
 
 _PIPELINE_FILES = {"opt": "./pipeline.yaml", "scalar": "./scalar.yaml"}
@@ -32,6 +36,11 @@ _PIPELINE_DIR = str(Path(__file__).parent.parent)
 """Where pipeline files and the local schedules they name live (``_compiler/``)."""
 _OPT_MIN_TILE = 32
 """Inner tiles narrower than 32 waste vector lanes."""
+GRID_SCHEDULE_KEY = "cpu_grid_schedule"
+"""Config key: the OpenMP schedule of the kernel's grid, one of
+``GRID_SCHEDULES``. ``static`` (the default): each thread runs one contiguous
+block of the grid. ``dynamic``: threads that run out of work take iterations
+from the others' blocks, for grids whose cells' work the data decides."""
 
 
 def pipeline_descriptor(pipeline: str | None = None) -> Descriptor:
@@ -74,9 +83,24 @@ class CpuTarget(MLIRTarget):
 
     name = "cpu"
     pipelines = PIPELINES
+    config_keys = frozenset({GRID_SCHEDULE_KEY})
 
     def default_pipeline(self) -> str:
         return default_pipeline()
+
+    def configure(self, module: ir.Module, config: Mapping[str, object]) -> None:
+        schedule = config.get(GRID_SCHEDULE_KEY)
+        if schedule is None or schedule == "static":
+            return
+        if schedule not in GRID_SCHEDULES:
+            raise MLIRBackendError(
+                f"config key '{GRID_SCHEDULE_KEY}' is {schedule!r}; "
+                f"expected one of {GRID_SCHEDULES}"
+            )
+        with module.context:
+            module.operation.attributes[GRID_SCHEDULE_ATTR] = ir.StringAttr.get(
+                schedule
+            )
 
     def lowering(
         self,

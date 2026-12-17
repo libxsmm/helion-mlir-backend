@@ -24,6 +24,9 @@ from .fold_full_insert_slices import fold_full_insert_slices
 from .fold_pad_unit_inserts import fold_pad_unit_inserts
 from .fold_unit_dim_collapses import fold_unit_dim_collapses
 from .forward_rows import forward_rows
+from .grid_schedule import GRID_SCHEDULE_ATTR
+from .grid_schedule import GRID_SCHEDULES
+from .grid_schedule import grid_schedule
 from .hoist_allocas import hoist_allocas
 from .hoist_invariant_scalars import hoist_invariant_scalars
 from .insert_uncollapsed_tiles import insert_uncollapsed_tiles
@@ -82,6 +85,8 @@ from .yield_slices_in_place import yield_slices_in_place
 
 __all__ = [
     "AMX_OFF_ATTR_NAME",
+    "GRID_SCHEDULES",
+    "GRID_SCHEDULE_ATTR",
     "OPERAND_PACK_ATTR_NAME",
     "OVERWRITTEN_ATTR_NAME",
     "HelionTransformDialect",
@@ -100,6 +105,7 @@ __all__ = [
     "fold_pad_unit_inserts",
     "fold_unit_dim_collapses",
     "forward_rows",
+    "grid_schedule",
     "hoist_allocas",
     "hoist_invariant_scalars",
     "insert_uncollapsed_tiles",

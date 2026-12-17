@@ -206,6 +206,9 @@ Pipeline:
   ## A worksharing loop ending its parallel region without its own barrier: the
   ## region's join barrier follows (one barrier per launch, not two).
   - schedule: "helion_transforms.py[gen=nowait_final_loops]"
+  ## The schedule a kernel's config asks for on its grid (e.g. dynamic, for cells
+  ## whose work the data decides); without one, the loops are left as they are.
+  - schedule: "helion_transforms.py[gen=grid_schedule]"
   # Accumulator reads' subviews fitted to the register tile, which the AMX
   # rewrite of a K loop takes them for.
   - schedule: "helion_transforms.py[gen=amx_move_offsets]"

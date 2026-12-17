@@ -727,6 +727,17 @@ def nowait_final_loops() -> ir.Module:
     return schedule
 
 
+def grid_schedule() -> ir.Module:
+    """Schedule: the grid's worksharing loops get the OpenMP schedule the
+    kernel's config asked for (none asked: unchanged)."""
+    ht.HelionTransformDialect.load()
+    with schedule_boilerplate() as (schedule, named_seq):
+        funcs = lh_transform.match_op(named_seq.bodyTarget, "func.func")
+        ht.grid_schedule(funcs)
+        transform.yield_()
+    return schedule
+
+
 def hoist_allocas() -> ir.Module:
     """Schedule: hoist every function's static stack buffers out of loops."""
     ht.HelionTransformDialect.load()
